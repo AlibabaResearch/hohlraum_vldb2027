@@ -146,7 +146,7 @@ class CapacityController:
         key=entry.hash_value[0]
         self.observe(entry,self.host.sli.profiles([key],self.host.now())[key],self.host.now())
 
-    def write_sample(self, entry):
+    def write_sample(self, entry, *, pages=1):
         key=entry.hash_value[0];now=self.host.now()
         profile=self.host.sli.profiles([key],now)[key]
         self.observe(entry,profile,now)
@@ -160,7 +160,7 @@ class CapacityController:
     def wrote(self, sample):
         if sample is not None and sample[3] == self.epoch:self.accepted.append(sample[:3])
 
-    def discarded(self, entry, budget_exhausted=False):
+    def discarded(self, entry, budget_exhausted=False, rejected_on_entry=False):
         now=self.host.now();key=entry.hash_value[0]
         profile=self.host.sli.profiles([key],now)[key]
         self.observe(entry,profile,now)
@@ -168,7 +168,7 @@ class CapacityController:
         if not budget_exhausted and accepted and rejected_at is not None:
             self.slack.append((now,max(0.,now-rejected_at),self.host.cache.page_size*self.host.kv_bytes_per_token))
 
-    def removed(self, entry):
+    def removed(self, entry, promoted=True):
         self.states.pop(entry.id,None)
 
     def read_progress(self, rid, waiting, now, has_ssd):

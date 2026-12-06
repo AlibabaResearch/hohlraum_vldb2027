@@ -1,5 +1,36 @@
 """Activate the policy after native warmup, preserving KV and observed history."""
 import json
+import threading
+
+
+def install_virtual_writes(tree):
+    """Time native full-admission writes without activating the formal policy."""
+    from hohlraum.core.staging_storage import _HiSimStorage
+    from sglang_simulator.simulation.manager import StateManager
+
+    if getattr(tree, '_hisim_warmup_storage', None) is not None:
+        return tree._hisim_warmup_storage
+
+    class WarmupResidency:
+        cache = tree
+        lock = threading.RLock()
+        inflight = {}
+        total_tokens = tree.cache_controller.mem_pool_host.anchor_entry.host_pool.size
+
+        def _physical_available(self):
+            return tree.cache_controller.mem_pool_host.anchor_entry.host_pool.available_size()
+
+        def release_bounce_source(self, operation_id):
+            from hohlraum.core.staging_storage import NativeHost
+            NativeHost.release_bounce_source(self, operation_id)
+
+    backing = tree.cache_controller.storage_backend
+    storage = _HiSimStorage(WarmupResidency(), backing, tree.page_size,
+                            backing.page_bytes // tree.page_size)
+    if storage._threaded:
+        tree._hisim_warmup_storage = storage
+        storage.install_virtual_write_handler(StateManager.get_global_clock)
+        return storage
 
 
 def activate(tree, source, now, output, rows, dataset):

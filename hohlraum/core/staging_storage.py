@@ -4,7 +4,7 @@ StagingPolicy owns decisions; native runtimes retain scheduling and I/O timing.
 """
 from __future__ import annotations
 from contextlib import nullcontext, contextmanager
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import dataclass
 import json
 import heapq
@@ -13,10 +13,11 @@ from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from hohlraum.core.sli import SLI
 from hohlraum.core.read_pressure import install_prefill_observer, observe_physical_wait
 from hohlraum.core.staging_policy import StagingPolicy
+from hohlraum.core.unified_capacity_controller import UnifiedCapacityController
 import os
 import threading
 import time
-from functools import wraps, partial
+from functools import wraps
 
 
 def native_completion_timestamp(req, fallback):
@@ -291,9 +292,6 @@ def return_waiting_to_read(h):
         # Account for blocked ownership returns as cutover writes. Keep each
         # existing allocation until the native write acknowledgement.
         h._staging_return_flush.update(x['key'] for x in blocked)
-        for e in ordered:
-            if e.hash_value[0] in h._staging_return_flush and e.operation is None and not h._has_ssd_copy(e):
-                h._submit_stage_write(e,transition=True)
         after=dict(restored_pages=len(restored),blocked=blocked,read_tokens=h.read_allocated(),
                    physical_free=h._physical_available(),waiting_pages=h.waiting_staging_tokens()//page,
                    deferred_pages=len(deferred))
@@ -308,6 +306,44 @@ def return_waiting_to_read(h):
         assert h.read_allocated()<=h.read_limit,record
         h._budget_return_started=True
     finally:
+        h._in_drive=was_driving
+    # Submitting a HiSim write polls the shared virtual device and can release
+    # bounce sources (including other queued writes). Keep that I/O progress
+    # outside the allocation-preserving ownership transaction above.
+    for e in ordered:
+        if (e.owner == 'staging' and e.hash_value[0] in h._staging_return_flush
+                and e.operation is None and not h._has_ssd_copy(e)):
+            h._submit_stage_write(e,transition=True)
+
+
+def return_excess_to_read(h, target):
+    core=h.cache.tree_core;page=h.cache.page_size
+    entries=list(h.stage.values())
+    recency={k:n.last_access_time for n in core._node_arena.values() for k in n.hash_value or ()}
+    for e in entries:
+        key=e.hash_value[0]
+        recency[key]=max(e.last_access_time,recency.get(key,e.last_access_time))
+    was_driving=h._in_drive;h._in_drive=True
+    try:
+        for e in sorted(entries,key=lambda e:len(e.prefix_hashes)):
+            if h.waiting_staging_tokens()<=target or h.read_allocated()+page>h.read_limit:
+                break
+            parent=e.prefix_hashes[-1] if e.prefix_hashes else None
+            if (e.owner!='staging' or e.read_pins or e.operation is not None
+                    or getattr(e,'copy_committed',False) or parent in h.stage):
+                continue
+            anchor=core.root_node if parent is None else next(
+                (n for n in core._node_arena.values() if parent in (n.hash_value or ())),None)
+            if anchor is not None and parent is not None:
+                length=(anchor.hash_value.index(parent)+1)*page
+                if length<len(anchor.key):
+                    anchor,action=core._split_node(anchor.key,anchor,length)
+                    if action is not None:h.cache._apply_cache_action(action)
+            if anchor is not None:h._return_read(e,anchor)
+    finally:
+        for n in core._node_arena.values():
+            times=[recency[k] for k in n.hash_value or () if k in recency]
+            if times:n.last_access_time=max(times)
         h._in_drive=was_driving
 
 
@@ -327,6 +363,14 @@ class StagedPage:
 
 
 class NativeHost:
+    def persisted_ssd_keys(self):
+        """Snapshot logical SSD keys, excluding staged and in-flight payloads."""
+        from .parallel_file_io import persisted_ssd_keys
+        backend = getattr(self, 'ssd_backend', None)
+        if backend is None:
+            backend = getattr(self, 'storage', None)
+        return persisted_ssd_keys(backend)
+
     def on_requests(self, requests, now):
         if self.lifecycle is not None or self.sli is not None:
             for req in requests:
@@ -381,7 +425,9 @@ class NativeHost:
         self.budget_exhausted_at_s=None
         self._next_budget_snapshot_s=0.
         self._next_stats_snapshot_s=0.
-        self.staging_pressure=dict(discard_on_entry=0,pre_retire=0,wait_existing_write=0,no_read_candidate=0,no_stage_candidate=0,no_retire_progress=0,transfer_attempts=0,transfer_succeeded=0,transfer_failed=0)
+        self._next_expired_reclaim_s=0.
+        self._in_proactive_maintain=False
+        self.staging_pressure=dict(discard_on_entry=0,pre_retire=0,wait_existing_write=0,no_read_candidate=0,no_stage_candidate=0,no_retire_progress=0,transfer_attempts=0,transfer_succeeded=0,transfer_failed=0,proactive_headroom_triggers=0,proactive_expired_reclaims=0,proactive_headroom_freed_tokens=0)
         self.last_transfer_pressure=None
         self._in_drive=False
         self.sli=SLI(self,cfg)
@@ -405,9 +451,11 @@ class NativeHost:
         self.component.drive_host_eviction=self._drive_host_eviction
         self.allocation_progress = {}
         self._read_ownership = Counter()
+        self._head_prefix_pages = {}
         self.ssd_backend = cache.cache_controller.storage_backend
         self.storage = storage_factory(self, self.ssd_backend, cache.page_size,
                                       self.kv_bytes_per_token)
+        self._configure_staging_headroom(cfg)
         cache.cache_controller.storage_backend = self.storage
         install_storage_adapter(self, self.storage)
         self._attach_write_ack()
@@ -421,6 +469,7 @@ class NativeHost:
                 from hohlraum.core.capacity_controller import native_capacity_consensus
                 self.capacity_consensus=native_capacity_consensus(self.capacity_controller)
             self._attach_capacity_feedback()
+
             self._attach_writeback_feedback()
         elif (not os.environ.get('SGLANG_SIMULATOR_CONFIG_PATH')
               and cache.tp_world_size>1 and cfg.get('write_budget_bytes') is not None):
@@ -428,10 +477,34 @@ class NativeHost:
             self.budget_consensus=native_budget_consensus(self)
         query = cache.cache_controller._storage_hit_query
         @wraps(query)
-        def pinned_query(*args, **kwargs):
+        def pinned_query(operation, *args, **kwargs):
+            # Compute stateless SHA-256 page hashes outside self.lock so the
+            # main scheduler thread never blocks on CPU hashing.
+            if (getattr(operation, 'all_hash_values', None) is None
+                    and getattr(operation, 'token_ids', None) is not None):
+                from sglang.srt.mem_cache.utils import get_storage_hash_str
+                operation.all_hash_values = get_storage_hash_str(
+                    operation.token_ids, operation.last_hash, page_size=cache.page_size
+                )
             with self.lock:
-                return query(*args, **kwargs)
+                return query(operation, *args, **kwargs)
         cache.cache_controller._storage_hit_query = pinned_query
+
+    def _configure_staging_headroom(self, cfg):
+        headroom_fraction = cfg.get('headroom_fraction', 0.05 if self.storage._threaded else 0.0)
+        override = self.storage.__dict__.get('platform', {}).get(
+            'staging_headroom_fraction', cfg.get('staging_headroom_fraction',
+                os.environ.get('HOHLRAUM_STAGING_HEADROOM_FRACTION')))
+        if override is not None:
+            headroom_fraction = max(0.0, min(0.5, float(override)))
+        self.headroom_fraction = float(headroom_fraction)
+        if not (0.0 <= self.headroom_fraction <= 0.5 if override is not None
+                else 0.0 <= self.headroom_fraction < 0.5):
+            raise ValueError('headroom_fraction outside supported range')
+        raw_headroom_tokens = cfg.get('headroom_tokens')
+        self._configured_headroom_tokens = None if raw_headroom_tokens is None else int(raw_headroom_tokens)
+        if self._configured_headroom_tokens is not None and self._configured_headroom_tokens < 0:
+            raise ValueError('headroom_tokens must be nonnegative')
 
     def contains(self, key):
         return key in self.stage
@@ -462,6 +535,8 @@ class NativeHost:
             self.cache.dec_host_lock_ref(*entry.read_pin_lock)
             entry.read_pin_lock = None
         self._release_transferred_source(entry)
+        if not entry.read_pins and getattr(entry, 'bounce_copied', False) and entry.operation is not None:
+            self.release_bounce_source(entry.operation)
         if (not entry.read_pins and entry.operation is None
                 and getattr(entry, 'fallback_write_committed', False)
                 and self.stage.get(entry.hash_value[0]) is entry):
@@ -602,6 +677,85 @@ class NativeHost:
         physical=self._physical_available()+deferred_free
         return max(0,min(physical,self.read_limit-self.read_allocated(deferred_free)))
 
+    def _effective_staging_headroom_tokens(self, staging_limit=None):
+        staging_limit = self.staging_limit if staging_limit is None else staging_limit
+        if (not self.storage._threaded or not self.storage_active()
+                or self._budget_exhausted() or staging_limit <= 0):
+            return 0
+        page = self.cache.page_size
+        cap = (staging_limit // 2) // page * page
+        if cap <= 0:
+            return 0
+        if self._configured_headroom_tokens is not None:
+            desired = self._configured_headroom_tokens // page * page
+            return min(desired, cap)
+        if self.headroom_fraction <= 0.0:
+            return 0
+        desired = int(self.total_tokens * self.headroom_fraction) // page * page
+        return min(desired, cap)
+
+    def _effective_headroom_tokens(self):
+        return self._effective_staging_headroom_tokens()
+
+    def async_write_trapped_tokens(self):
+        if not self.storage._threaded:
+            return 0
+        page = self.cache.page_size
+        inflight = sum(page for e in self.inflight.values()
+                       if self.stage.get(e.hash_value[0]) is e and not e.read_pins)
+        prefix = sum(self._tokens(n) for n in self._pending_prefix_read_releases().values())
+        return inflight + prefix
+
+    def _maintain_staging_headroom(self):
+        """Pre-flush excess waiting staging pages in the background to keep physical headroom inside staging.
+
+        Read DRAM stays at 100% of read_limit. Foreground prefetches can then
+        move cold Read leaves into Staging's pre-cleared slots with zero SSD
+        writes on the critical path, while background parallel writes refill
+        the headroom.
+        """
+        headroom = self._effective_staging_headroom_tokens()
+        if headroom <= 0 or self._in_drive:
+            return 0
+        page = self.cache.page_size
+        target_waiting = self.staging_limit - headroom
+        if self.waiting_staging_tokens() <= target_waiting:
+            return 0
+        pending_free = sum(page for e in self.inflight.values()
+                           if self.stage.get(e.hash_value[0]) is e and not e.read_pins)
+        if self._physical_available() + pending_free >= headroom:
+            return 0
+        self._in_drive = True
+        self.staging_policy.begin_round()
+        freed_total = 0
+        triggered = False
+        try:
+            while (not self._budget_exhausted()
+                   and self.waiting_staging_tokens() > target_waiting
+                   and self._physical_available() + pending_free < headroom):
+                entry = self.staging_policy.choose()
+                if entry is None:
+                    break
+                before = (len(self.stage), len(self.inflight))
+                was_pending = entry.operation is not None
+                freed = self._retire_staging(entry)
+                if not was_pending and entry.operation is not None and not entry.read_pins:
+                    pending_free += page
+                if freed:
+                    freed_total += freed
+                if before == (len(self.stage), len(self.inflight)):
+                    break
+                triggered = True
+            self._record_peaks()
+        finally:
+            self.staging_policy.end_round()
+            self._in_drive = False
+        if triggered:
+            self.staging_pressure['proactive_headroom_triggers'] += 1
+        if freed_total:
+            self.staging_pressure['proactive_headroom_freed_tokens'] += freed_total
+        return freed_total
+
 
     def _reserve_read_transfer(self,entry,anchor,credit=0):
         deficit=self.read_allocated()+self.cache.page_size-credit-self.read_limit
@@ -669,6 +823,49 @@ class NativeHost:
         return self.staging_policy.index.has_resident_descendant(key)
 
     def resident_keys(self): return set(self._host_index.host_keys)|set(self.stage)
+
+    def ssd_io_counters(self):
+        storage = getattr(self, 'storage', None)
+        if isinstance(storage, _SGLangStorage):
+            with storage._io_lock:
+                storage._account_io_time()
+                return (storage.read_bytes_completed, storage.read_busy_time_s,
+                        storage.write_bytes_completed, storage.write_busy_time_s,
+                        storage.io_busy_time_s)
+        device = getattr(storage, 'virtual_ssd', None) or storage
+        return tuple(getattr(device, name, default) for name, default in (
+            ('read_bytes_completed', 0), ('read_busy_time_s', 0.0),
+            ('write_bytes_completed', 0), ('write_busy_time_s', 0.0),
+            ('io_busy_time_s', 0.0)))
+
+    def resident_read_hashes(self):
+        index = getattr(self, '_host_index', None)
+        core = getattr(getattr(self, 'cache', None), 'tree_core', None)
+        if index is None or core is None:
+            return ()
+        keys = OrderedDict()
+        for node in sorted(getattr(index, 'nodes', {}).values(),
+                           key=lambda n: getattr(n, 'last_access_time', 0)):
+            for key in getattr(node, 'hash_value', ()) or ():
+                if key in index.host_keys:
+                    keys.pop(key, None)
+                    keys[key] = None
+        limit = self.total_tokens // self.cache.page_size
+        return tuple(keys)[-limit:] if limit else ()
+
+    def resident_read_parents(self):
+        index = getattr(self, '_host_index', None)
+        if index is None:
+            return {}
+        parents = {}
+        for node in index.nodes.values():
+            parent_hashes = getattr(getattr(node, 'parent', None), 'hash_value', ()) or ()
+            parent = parent_hashes[-1] if parent_hashes else None
+            for key in getattr(node, 'hash_value', ()) or ():
+                if key in index.host_keys:
+                    parents[key] = parent
+                parent = key
+        return parents
     def _copy_bits(self,keys):
         # Independent per-key bits use the native single-key predicate.
         exists=self.ssd_backend.exists
@@ -816,18 +1013,22 @@ class NativeHost:
                          prefix_hashes=tuple(node.get_prefix_hash_values(node.parent)))
         self._next_stage_id-=1
         tracker=defaultdict(int);device=defaultdict(list);host=defaultdict(list)
-        if self._hbm_read_leaf(node):
-            if node.component_data[ComponentType.FULL].lock_ref:
-                self._read_ownership['locked_hbm_staging_transfers'] += 1
-                self._read_ownership['locked_hbm_staging_transferred_tokens'] += page
-            self._native_mutation('_release_full_host_duplicate',node,tracker,device,host)
-            core.full_host_duplicates.pop(node.id,None)
-            core._update_evictable_leaf_sets(node)
-            self._read_ownership['hbm_leaf_transfers'] += 1
-            if node.children:self._read_ownership['hbm_internal_transfers'] += 1
-            assert core.node_by_id(node.id) is node and not node.evicted
-        else:
-            self._native_mutation('_evict_host_leaf',node,tracker,device,host)
+        self._demoting_to_stage = True
+        try:
+            if self._hbm_read_leaf(node):
+                if node.component_data[ComponentType.FULL].lock_ref:
+                    self._read_ownership['locked_hbm_staging_transfers'] += 1
+                    self._read_ownership['locked_hbm_staging_transferred_tokens'] += page
+                self._native_mutation('_release_full_host_duplicate',node,tracker,device,host)
+                core.full_host_duplicates.pop(node.id,None)
+                core._update_evictable_leaf_sets(node)
+                self._read_ownership['hbm_leaf_transfers'] += 1
+                if node.children:self._read_ownership['hbm_internal_transfers'] += 1
+                assert core.node_by_id(node.id) is node and not node.evicted
+            else:
+                self._native_mutation('_evict_host_leaf',node,tracker,device,host)
+        finally:
+            self._demoting_to_stage = False
         # The native deletion owns all tree/index changes. Its one host free
         # is handed to the overlay, never passed to the allocator's free().
         assert tracker[ComponentType.FULL]==page and not any(device.values())
@@ -837,9 +1038,9 @@ class NativeHost:
     def _remove_stage(self,entry,free=False):
         key=entry.hash_value[0]
         assert self.stage.get(key) is entry
-        if self.capacity_controller:self.capacity_controller.removed(entry)
+        if self.capacity_controller:self.capacity_controller.removed(entry, promoted=not free)
         self.stage.pop(key)
-        if entry.operation is None:
+        if entry.operation is None and not getattr(entry, 'bounce_source_released', False):
             self.ssd_backend.release_transition(key)
         self._staging_changed(key)
         self._staging_return_flush.discard(key)
@@ -942,7 +1143,7 @@ class NativeHost:
             if not copied:
                 self.admission_drop_decisions+=1;self.discarded_tokens+=self.cache.page_size
             if self.capacity_controller and not copied:
-                self.capacity_controller.discarded(entry,decision.budget_exhausted)
+                self.capacity_controller.discarded(entry,decision.budget_exhausted,rejected_on_entry=rejected_on_entry)
             self._remove_stage(entry,free=True);self.staging_exits+=1
             return self.cache.page_size
         return self._submit_stage_write(entry)
@@ -1113,6 +1314,7 @@ class NativeHost:
                 self.cache.dec_host_lock_ref(*lock)
                 raise
             events['immediate_read_prefix_pages'] += 1
+        self._head_prefix_pages[head_key] = len(missing)
         return 'ready'
 
     def _submit_stage_write(self,entry,transition=False):
@@ -1121,7 +1323,8 @@ class NativeHost:
             assert entry.hash_value[0] in self._staging_return_flush, 'fallback only for blocked staging return'
             if not self.ssd_backend.allow_transition(entry.hash_value[0]):
                 raise RuntimeError('failed to classify a blocked staging return')
-        entry.capacity_sample = self.capacity_controller.write_sample(entry) if self.capacity_controller and entry.owner=='staging' and not transition else None
+        extra = self._head_prefix_pages.pop(entry.hash_value[0], 0) if entry.owner=='staging' and not transition else 0
+        entry.capacity_sample = self.capacity_controller.write_sample(entry, pages=1+extra) if self.capacity_controller and entry.owner=='staging' and not transition else None
         op=self.cache.cache_controller.write_storage(entry.payload,entry.key.raw_token_ids(),entry.hash_value,list(entry.prefix_hashes))
         entry.operation=op;self.inflight[op]=entry
         self._staging_changed(entry.hash_value[0])
@@ -1168,8 +1371,40 @@ class NativeHost:
             op=entry.operation;self.inflight.pop(op);entry.operation=None
             self._staging_changed(entry.hash_value[0])
             if self.capacity_controller and self._has_ssd_copy(entry):
+                observer = getattr(self.capacity_controller, 'observe_ssd_commit', None)
+                if observer is not None:
+                    observer(entry.hash_value)
                 self.capacity_controller.wrote(getattr(entry,"capacity_sample",None))
             entry.capacity_sample=None
+            if (getattr(entry, 'bounce_source_released', False)
+                    or (getattr(entry, 'bounce_copied', False) and not self._has_ssd_copy(entry))):
+                if self._has_ssd_copy(entry):self.ssd_written_tokens+=self.cache.page_size
+                else:
+                    self.ssd_write_failures+=1
+                    rejected = getattr(entry, 'write_budget_rejected', False)
+                    if rejected and self.budget_exhausted_at_s is None:
+                        self.budget_exhausted_at_s = self.now()
+                        self._budget_return_pending = bool(self.staging_limit or self.stage)
+                    if not (self._budget_exhausted() or rejected):
+                        raise RuntimeError(f"SSD write failed after bounce source release for {entry.hash_value[0]}")
+                    # The bounce copy already retired the source and notified
+                    # removed(). Only account for the lost page here; freeing
+                    # or removing it again would release another owner's slot.
+                    self.admission_drop_decisions+=1
+                    self.discarded_tokens+=self.cache.page_size
+                    if self.capacity_controller:
+                        self.capacity_controller.discarded(entry,budget_exhausted=True)
+                    if entry.owner == 'staging':
+                        if entry.read_pins:
+                            # The final reader retires the still-leased source.
+                            entry.fallback_write_committed = True
+                        else:
+                            self._remove_stage(entry, free=True)
+                            self.overlay_write_releases += 1
+                            self.staging_exits += 1
+                self.ssd_backend.release_transition(entry.hash_value[0])
+                self._release_written_read_prefixes()
+                return
             if getattr(entry, 'copy_committed', False):
                 if self._has_ssd_copy(entry):self.ssd_written_tokens+=self.cache.page_size
                 else:self.ssd_write_failures+=1
@@ -1200,6 +1435,35 @@ class NativeHost:
             # Completion itself is not a read or a reason to reinsert into LRU.
             self._remove_stage(entry,free=True);self.overlay_write_releases+=1;self.staging_exits+=1
         self.cache.dec_host_lock_ref=finish
+
+    def release_bounce_source(self, operation_id):
+        """Drop only the source lease; the receipt remains pending until SSD ACK."""
+        entry = self.inflight.get(operation_id)
+        if entry is None:
+            receipt = self.cache.ongoing_backup.get(operation_id)
+            if receipt is not None and receipt[0] >= 0:
+                # Native receipts only release a source lock. SSD publication
+                # still belongs to the physical completion callback below.
+                self.cache.ongoing_backup.pop(operation_id)
+                self.cache.dec_host_lock_ref(*receipt)
+            return
+        if getattr(entry, 'bounce_source_released', False):
+            return
+        entry.bounce_copied = True
+        if entry.native_lock:
+            lock, entry.native_lock = entry.native_lock, None
+            self.cache.dec_host_lock_ref(*lock)
+        if entry.owner == 'staging':
+            # Existing read leases still own this payload until their last unpin.
+            if entry.read_pins or getattr(entry, 'copy_committed', False):
+                return
+            entry.bounce_source_released = True
+            op, entry.operation = entry.operation, None
+            self._remove_stage(entry, free=True)
+            entry.operation = op
+            self.overlay_write_releases += 1
+            self.staging_exits += 1
+        entry.bounce_source_released = True
 
     def _drive_host_eviction(self,required_free,tracker,device_frees,host_frees,cache_actions=None):
         storage_active=self.storage_active()
@@ -1260,7 +1524,12 @@ class NativeHost:
                 assert freed==self.cache.page_size, 'rejected read tail did not release its page'
                 self.staging_pressure["discard_on_entry"]+=1
                 return True
-            while waiting_tokens()>=max(self.cache.page_size,self.staging_limit):
+            # Zero is write-on-evict, not a one-page waiting partition. A
+            # transient source can be pinned by the very prefetch whose receive
+            # allocation triggered this eviction. Backpressuring every other
+            # victim on that source creates an allocation -> lease -> allocation
+            # cycle. Keep its ownership/pins, but continue retiring other victims.
+            while self.staging_limit > 0 and waiting_tokens() >= self.staging_limit:
                 entry=self.staging_policy.choose()
                 if entry is None:
                     self.staging_pressure['no_stage_candidate']+=1
@@ -1300,7 +1569,34 @@ class NativeHost:
                 before=(len(self.stage),len(self.inflight))
                 retire(entry)
                 if before==(len(self.stage),len(self.inflight)):break
-            if not self._budget_exhausted():
+            expired_reclaimed = 0
+            if not self._budget_exhausted() and self.storage._threaded:
+                now = self.now()
+                if not self._in_proactive_maintain or now >= self._next_expired_reclaim_s:
+                    exhausted_candidates = False
+                    while not self._budget_exhausted():
+                        deferred = sum(v.numel() for v in host_frees.get(ComponentType.FULL, ()))
+                        phys_avail = self._physical_available() + deferred
+                        quota_avail = self.read_limit - self.read_allocated(deferred)
+                        if phys_avail >= min(target, quota_avail):
+                            break
+                        entry = self.staging_policy.choose_expired()
+                        if entry is None:
+                            exhausted_candidates = True
+                            break
+                        before = (len(self.stage), len(self.inflight))
+                        freed = retire(entry)
+                        if freed:
+                            expired_reclaimed += 1
+                            self.staging_pressure['proactive_expired_reclaims'] += 1
+                        if before == (len(self.stage), len(self.inflight)):
+                            break
+                    if self._in_proactive_maintain and exhausted_candidates:
+                        self._next_expired_reclaim_s = now + 0.25
+            need_read_evict = not self._budget_exhausted() and not enough()
+            if self._in_proactive_maintain and (expired_reclaimed or need_read_evict):
+                self.staging_pressure['proactive_headroom_triggers'] += 1
+            if need_read_evict:
                 self._drive_read_leaves(required_free,tracker,device_frees,host_frees,
                                                    leaf_handler=stage_leaf,should_stop=enough)
             self._record_peaks()
@@ -1331,13 +1627,13 @@ class NativeHost:
             if key not in meta:
                 raise ValueError(f'Hohlraum request missing lifecycle field {key}')
         hashes = self.sli.hashes_for_request(req, self.cache.page_size)
+        self.staging_policy.observe((meta['root'],meta['owner']),hashes)
+        self.request_hashes[req.rid]=hashes
+        self.sli.arrive(req,now,hashes)
         if self.capacity_controller is not None:
             observer = getattr(self.capacity_controller, 'observe_request_hits', None)
             if observer is not None:
                 observer(hashes, now)
-        self.staging_policy.observe((meta['root'],meta['owner']),hashes)
-        self.request_hashes[req.rid]=hashes
-        self.sli.arrive(req,now,hashes)
         self.admission_observed_rids.add(req.rid)
 
     def finish_request(self,req):
@@ -1368,7 +1664,8 @@ class NativeHost:
         if self._budget_exhausted() and self._budget_return_pending:
             return_waiting_to_read(self)
         self._record_budget_progress()
-        freed=self.cache.evict_host(required_free)
+        freed = self.cache.evict_host(required_free)
+        freed += self._maintain_staging_headroom()
         # Live progress snapshots are observational, not a scheduler decision.
         # The result exporter still reads fresh stats at experiment completion.
         now = self.now()
@@ -1391,10 +1688,10 @@ class NativeHost:
         if target==0 and exhausted and (previous or self._budget_return_pending):
             return_waiting_to_read(self)
         else:
-            # The existing eviction driver first retires staging overflow, then
-            # shrinks read using its native victim order. Locked/in-flight pages
-            # defer reclamation; they are never counted as free prematurely.
+            if target<previous:
+                return_excess_to_read(self,target)
             self.cache.evict_host(0)
+            self._maintain_staging_headroom()
         return True
 
     def _attach_capacity_feedback(self):
@@ -1416,12 +1713,18 @@ class NativeHost:
         original_finish=cache._finish_storage_prefetch
         def finish(request,fulfilled_tokens,reason):
             remaining=unresolved.pop(request.rid,0)
-            control.failed(request.rid,max(0,remaining-fulfilled_tokens),reason)
+            lost=max(0,remaining-fulfilled_tokens)
+            if hasattr(control,'finish_prefetch'):
+                control.finish_prefetch(request.rid,fulfilled_tokens,lost,reason)
+            else:
+                control.failed(request.rid,lost,reason)
             return original_finish(request,fulfilled_tokens,reason)
         cache._finish_storage_prefetch=finish
         original_discard=cache.discard_storage_prefetch_accounting
         def discard(request):
             unresolved.pop(request.rid,None)
+            if hasattr(control,'discard_prefetch'):
+                control.discard_prefetch(request.rid)
             control.end_read(request.rid,self.now())
             return original_discard(request)
         cache.discard_storage_prefetch_accounting=discard
@@ -1439,20 +1742,32 @@ class NativeHost:
             return ready
         cache.check_prefetch_progress=check
 
-    def reset(self):
+    def reset(self, hard=True):
+        # Formal measurement cutover retains physical ownership and leases.
+        # Native cache reset uses the default hard path after allocator reset.
+        if not hard:
+            if self.capacity_controller:
+                self.capacity_controller.reset()
+            return
         # Called AFTER native reset, which has cleared the shared host allocator.
-        if self.capacity_controller:self.capacity_controller.reset()
         self.storage.reset()
         self.staging_policy.reset_prefix_stats()
         self._staging_return_flush.clear()
+        self._head_prefix_pages.clear()
         self._budget_return_pending=False
         self._budget_return_started=False
         self.sli.ready_hashes.clear()
         self.stage.clear();self._waiting_stage_keys.clear();self.inflight.clear();self.request_hashes.clear()
         self._host_index.__init__(self.cache.tree_core,ComponentType.FULL)
         self._next_stats_snapshot_s=0.
+        self._next_expired_reclaim_s=0.
         self.staging_policy.index.clear_residents()
         self._bind_resident_index()
+        if self.capacity_controller:
+            if isinstance(self.capacity_controller, UnifiedCapacityController):
+                self.capacity_controller.reset(hard=hard)
+            else:
+                self.capacity_controller.reset()
 
     def stats(self):
         read,stage=self._counts()
@@ -1468,6 +1783,8 @@ class NativeHost:
                     read_tokens=read,staging_tokens=stage,read_limit_tokens=self.read_limit,
                     read_allocated_tokens=self.read_allocated(),read_available_tokens=self.read_available(),
                     physical_free_tokens=self._physical_available(),
+                    headroom_tokens=self._effective_headroom_tokens(),
+                    headroom_fraction=self.headroom_fraction,
                     staging_limit_tokens=self.staging_limit,pending_write_tokens=len(self.inflight)*self.cache.page_size,
                     configured_staging_limit_tokens=self.configured_staging_limit,
                     waiting_staging_tokens=self.waiting_staging_tokens(),
@@ -1480,6 +1797,10 @@ class NativeHost:
                     storage_execution='native_sglang',performance_validated=False)
         result['regular_write_bytes'] = self.ssd_backend.regular_write_bytes
         result['transition_write_bytes'] = self.ssd_backend.transition_write_bytes
+        virtual_ssd = getattr(self.storage, 'virtual_ssd', None)
+        if virtual_ssd is not None:
+            result['write_bounce_buffer'] = virtual_ssd.bounce_stats()
+            result['write_bounce_buffer']['bounce_read_hits'] = self.storage.bounce_read_hits
         return result
 
 
@@ -1513,7 +1834,7 @@ def install_storage_adapter(h, backend):
     pending_commits = None
     active_read = None
     transfer = None
-    if ((h.staging_limit or h.cfg.get('dynamic_capacity')) and cache.pp_size == 1
+    if ((h.staging_limit or h.cfg.get('dynamic_capacity') or getattr(backend, 'virtual_ssd', None) is not None) and cache.pp_size == 1
             and not core.is_eagle and getattr(controller, 'prefetch_buffer', None) is not None):
         from hohlraum.core.staging_read import StagingReadTransfers
         transfer = StagingReadTransfers(h, backend)
@@ -1525,7 +1846,7 @@ def install_storage_adapter(h, backend):
         install_prefetch_reclaim(cache, lambda: h.storage_active() and not h._budget_exhausted(),
                                  h._read_ownership)
     query = controller._storage_hit_query
-    if backend._threaded:
+    if backend._read_threaded:
         def lookup(operation, *args, **kwargs):
             with backend.observe_query_sources() as resident:
                 keys, tokens = query(operation, *args, **kwargs)
@@ -1537,7 +1858,7 @@ def install_storage_adapter(h, backend):
             backend.begin_read(operation, keys[:tokens // cache.page_size])
             return keys, tokens
     controller._storage_hit_query = lookup
-    if backend._threaded:
+    if backend._read_threaded:
         page_get = controller.page_get_func
         def read_batch(operation, *args, **kwargs):
             with backend.read_context(operation):
@@ -1606,8 +1927,11 @@ class ReadLease:
     keys: list
     entries: dict
     ssd_read_active: bool = False
+    ssd_read_seen: bool = False
     claim: object = None
     staged_at_query: frozenset = frozenset()
+    _ssd_check_key: object = None
+    _ssd_check_value: bool = False
 
 
 def migrate_prefetch_leases(host):
@@ -1648,6 +1972,7 @@ class StagingStorage:
         self.events = Counter()
 
     _threaded = False
+    _read_threaded = False
 
     def put(self, entry):
         with self.lock:
@@ -1668,7 +1993,7 @@ class StagingStorage:
                 if entry is not None:
                     entries[i] = entry
             self.leases[id(operation)] = ReadLease(operation, list(keys), entries)
-            if not self._threaded:
+            if not self._read_threaded:
                 self.events['requests'] += 1
 
     def confirm_read(self, keys):
@@ -1676,12 +2001,16 @@ class StagingStorage:
             self.residency.confirm_read(keys)
 
     def release_read_claim(self, lease):
-        if lease.claim is not None and self._threaded:
+        if lease.claim is not None and self._read_threaded:
             for entry in lease.claim.sources.values():
                 self.residency.release_source(entry)
         lease.claim = None
 
     def finish_read(self, operation):
+        route = getattr(operation, '_sim_read_route', None)
+        cancel = getattr(route, 'cancel', None)
+        if cancel is not None:
+            cancel()
         with self.lock:
             lease = self.leases.pop(id(operation), None)
             if lease is not None:
@@ -1710,11 +2039,62 @@ class StagingStorage:
 
 class _SGLangStorage(StagingStorage):
     _threaded = True
+    _read_threaded = True
 
     def __init__(self, residency, backing, page_size, token_bytes):
         super().__init__(residency, backing, page_size, token_bytes)
         self.pool = residency.cache.cache_controller.storage_host_pool
         self._read_local = threading.local()
+        # Counter accounting must never wait for the scheduler's residency lock.
+        self._io_lock = threading.Lock()
+        self.read_bytes_completed = self.write_bytes_completed = 0
+        self.read_busy_time_s = self.write_busy_time_s = 0.0
+        self.io_busy_time_s = 0.0
+        self._io_active = [0, 0]
+        self._io_updated_at = time.monotonic()
+
+    def _account_io_time(self):
+        # Caller holds _io_lock.
+        now = time.monotonic()
+        dt = now - self._io_updated_at
+        reads, writes = self._io_active
+        if reads:
+            self.read_busy_time_s += dt
+        if writes:
+            self.write_busy_time_s += dt
+        if reads or writes:
+            self.io_busy_time_s += dt
+        self._io_updated_at = now
+
+    @contextmanager
+    def _physical_io(self, direction):
+        with self._io_lock:
+            self._account_io_time()
+            self._io_active[direction] += 1
+        try:
+            yield
+        finally:
+            with self._io_lock:
+                self._account_io_time()
+                self._io_active[direction] -= 1
+
+    def _completed_io(self, direction, pages):
+        with self._io_lock:
+            name = 'write_bytes_completed' if direction else 'read_bytes_completed'
+            setattr(self, name, getattr(self, name) + pages * self.page_size * self.token_bytes)
+
+    def batch_set(self, keys, data, extra_info=None):
+        with self._physical_io(1):
+            result = self.backing.batch_set(keys, data, extra_info)
+            self._completed_io(1, len(keys) if result else 0)
+        return result
+
+    def batch_set_v1(self, keys, host_indices, extra_info=None):
+        with self._physical_io(1):
+            result = self.backing.batch_set_v1(keys, host_indices, extra_info)
+            self._completed_io(1, sum(bool(x) for x in result)
+                               if isinstance(result, (list, tuple)) else len(keys) if result else 0)
+        return result
 
     @contextmanager
     def observe_query_sources(self):
@@ -1751,10 +2131,55 @@ class _SGLangStorage(StagingStorage):
             self._read_local.lease = previous
 
 
+    def _lease_has_ssd_pages(self, lease, operation):
+        if lease.ssd_read_active or lease.ssd_read_seen:
+            return True
+        host_indices = getattr(operation, 'host_indices', None)
+        if host_indices is not None:
+            n_pages = min(len(lease.keys), len(host_indices) // self.page_size)
+        else:
+            hit_tokens = getattr(operation, 'storage_hit_count', None)
+            if hit_tokens is not None:
+                threshold = getattr(self.residency.cache, 'prefetch_threshold', 0) or 0
+                if hit_tokens < threshold:
+                    return False
+                n_pages = min(len(lease.keys), int(hit_tokens) // self.page_size)
+            else:
+                n_pages = len(lease.keys)
+        if n_pages <= 0:
+            return False
+        claim = lease.claim
+        claim_id = id(claim) if claim is not None else 0
+        cache_key = (n_pages, claim_id, len(lease.entries))
+        if lease._ssd_check_key == cache_key:
+            return lease._ssd_check_value
+        sources = claim.sources if claim is not None else None
+        staged = lease.staged_at_query
+        entries = lease.entries
+        has_ssd = False
+        for i in range(n_pages):
+            if i in entries:
+                continue
+            key = lease.keys[i]
+            if sources is not None and key in sources:
+                continue
+            if key in staged:
+                continue
+            has_ssd = True
+            break
+        lease._ssd_check_key = cache_key
+        lease._ssd_check_value = has_ssd
+        return has_ssd
+
     def physical_ssd_pending(self, operation):
         with self.lock:
             lease = self.leases.get(id(operation))
-            return lease is not None and lease.ssd_read_active
+            if lease is None:
+                return False
+            is_term = getattr(operation, 'is_terminated', None)
+            if is_term is not None and is_term():
+                return False
+            return self._lease_has_ssd_pages(lease, operation)
 
     @contextmanager
     def _physical_read(self):
@@ -1762,8 +2187,10 @@ class _SGLangStorage(StagingStorage):
         if lease is not None:
             with self.lock:
                 lease.ssd_read_active = True
+                lease.ssd_read_seen = True
         try:
-            yield
+            with self._physical_io(0):
+                yield
         finally:
             if lease is not None:
                 with self.lock:
@@ -1836,6 +2263,7 @@ class _SGLangStorage(StagingStorage):
                 raise RuntimeError('SSD backend returned invalid read result length')
             result[i:end] = pages
             self.events['ssd_read_bytes'] += sum(x is not None for x in pages) * self.page_size * self.token_bytes
+            self._completed_io(0, sum(x is not None for x in pages))
             i = end
         return result
 
@@ -1863,6 +2291,7 @@ class _SGLangStorage(StagingStorage):
                 raise RuntimeError('SSD backend returned invalid read result length')
             success[i:end] = result
             self.events['ssd_read_bytes'] += sum(bool(x) for x in result) * self.page_size * self.token_bytes
+            self._completed_io(0, sum(bool(x) for x in result))
             i = end
         return success
 
@@ -2003,16 +2432,74 @@ class BudgetStorage:
             return len(keys) == len(data)
 
     def batch_set_v1(self, keys, indices, extra_info=None):
+        if not keys:
+            return []
+        page = len(indices) // len(keys)
+        result = [False] * len(keys)
+        approved = []          # (orig_idx, key, page_indices, temp_reserved)
+        seen_in_batch = {}     # key -> first index or True if already on disk
+        dup_of_approved = defaultdict(list)
+        # Phase 1 (under lock, microseconds): check exists + exact FIFO budget cap.
         with self.lock:
-            if not keys:
-                return []
-            page = len(indices)//len(keys)
-            result = []
-            for i,key in enumerate(keys):
-                page_indices = indices[i*page:(i+1)*page]
-                result.append(self._write_page(
-                    key, lambda: self.backing.batch_set_v1([key], page_indices, extra_info)[0]))
+            for i, key in enumerate(keys):
+                prev = seen_in_batch.get(key)
+                if prev is not None:
+                    if prev is True:
+                        result[i] = True
+                    else:
+                        dup_of_approved[key].append(i)
+                    continue
+                if self.backing.batch_exists([key], None) == 1:
+                    self.release_transition(key)
+                    result[i] = True
+                    seen_in_batch[key] = True
+                    continue
+                is_transition = key in self.transition_keys
+                already_reserved = key in self.regular_reservations
+                additional = 0 if already_reserved else self.page_bytes
+                if (not is_transition and self.validation_cap is not None
+                        and self.regular_write_bytes + self.regular_reserved_bytes
+                            + (self.round_credits or 0) * self.page_bytes
+                            + additional > self.validation_cap):
+                    result[i] = False
+                    continue
+                temp_reserved = False
+                if not is_transition and not already_reserved:
+                    self.regular_reservations.add(key)
+                    temp_reserved = True
+                seen_in_batch[key] = i
+                approved.append((i, key, indices[i * page : (i + 1) * page], temp_reserved))
+        if not approved:
             return result
+        # Phase 2 (outside lock!): let backing write all approved pages in parallel.
+        approved_keys = [item[1] for item in approved]
+        if len(approved) == 1:
+            approved_indices = approved[0][2]
+        else:
+            import torch
+            approved_indices = torch.cat([item[2] for item in approved])
+        try:
+            write_ok = self.backing.batch_set_v1(approved_keys, approved_indices, extra_info)
+        except BaseException:
+            with self.lock:
+                for _, key, _, temp_reserved in approved:
+                    if temp_reserved:
+                        self.regular_reservations.discard(key)
+            raise
+        # Phase 3 (under lock, microseconds): charge succeeded writes, release failed temp claims.
+        with self.lock:
+            for (orig_idx, key, _, temp_reserved), ok in zip(approved, write_ok):
+                ok_bool = bool(ok)
+                if ok_bool:
+                    self._charge(key)
+                    result[orig_idx] = True
+                else:
+                    if temp_reserved:
+                        self.regular_reservations.discard(key)
+                    result[orig_idx] = False
+                for dup_idx in dup_of_approved.get(key, ()):
+                    result[dup_idx] = ok_bool
+        return result
 
 
 def _install_scheduler_hooks():
@@ -2036,11 +2523,26 @@ def _install_scheduler_hooks():
             tokenized = [item for request in requests for item in s._tokenized_requests(request)]
             h.on_requests(tokenized,h.now())
             return original_input(s,requests,*args,**kwargs)
+    def _drain_prefill_events(h):
+        pending = getattr(h, '_pending_prefill_events', None)
+        if not pending:
+            return
+        control = getattr(h, 'capacity_controller', None)
+        observer = getattr(control, 'observe_batch_prefill', None) if control is not None else None
+        if observer is None:
+            pending.clear()
+            return
+        while pending and pending[0][3].query():
+            tokens, avg_ctx, ev_start, ev_end = pending.popleft()
+            dur = max(0.0, float(ev_start.elapsed_time(ev_end)) / 1000.0)
+            if tokens > 0 and dur > 0.0:
+                observer(tokens, dur, avg_context=avg_ctx)
     @wraps(original_next)
     def next_batch(s,*args,**kwargs):
         h=policy(s)
         if h is None:return original_next(s,*args,**kwargs)
         with h.lock:
+            _drain_prefill_events(h)
             control=h.capacity_controller
             h.maintain()
             try:
@@ -2061,11 +2563,21 @@ def _install_scheduler_hooks():
             # timestamp. Sample before native output can reach the client.
             before_output = h.now() if not defer_completion and getattr(h, '_native_wall_clock', False) else None
             value=original_result(s,batch,result,*args,**kwargs)
+            _drain_prefill_events(h)
             if defer_completion:
                 h.on_batch_complete(requests, h.now(), defer_completion=True)
             else:
                 h.on_batch_complete(requests,h.now() if before_output is None else before_output)
             return value
+    def _batch_avg_context(batch):
+        extend_lens = getattr(batch, 'extend_lens', None)
+        prefix_lens = getattr(batch, 'prefix_lens', None)
+        if (extend_lens is not None and prefix_lens is not None
+                and len(extend_lens) > 0 and len(extend_lens) == len(prefix_lens)
+                and sum(extend_lens) > 0):
+            return (sum(q * (p + 0.5 * q) for q, p in zip(extend_lens, prefix_lens) if q > 0)
+                    / sum(q for q in extend_lens if q > 0))
+        return 0.0
     @wraps(original_run)
     def run(s,batch,*args,**kwargs):
         h=policy(s)
@@ -2073,6 +2585,30 @@ def _install_scheduler_hooks():
         observer = getattr(h.capacity_controller, 'observe_batch_prefill', None)
         if observer is None or not getattr(getattr(batch, 'forward_mode', None), 'is_extend', lambda: False)():
             return original_run(s,batch,*args,**kwargs)
+        extend_tokens = int(getattr(batch, 'extend_num_tokens', 0) or 0)
+        avg_ctx = _batch_avg_context(batch)
+        if getattr(h, '_native_wall_clock', False):
+            import torch
+            if torch.cuda.is_available():
+                stream = (getattr(s, 'forward_stream', None)
+                          if getattr(s, 'enable_overlap', False) else None)
+                if stream is None:
+                    stream = torch.cuda.current_stream()
+                ev_start = torch.cuda.Event(enable_timing=True)
+                ev_end = torch.cuda.Event(enable_timing=True)
+                ev_start.record(stream)
+                value = original_run(s,batch,*args,**kwargs)
+                ev_end.record(stream)
+                extend_tokens = extend_tokens or int(getattr(batch, 'extend_num_tokens', 0) or 0)
+                if extend_tokens > 0:
+                    with h.lock:
+                        pending = getattr(h, '_pending_prefill_events', None)
+                        if pending is None:
+                            pending = deque()
+                            h._pending_prefill_events = pending
+                        pending.append((extend_tokens, avg_ctx, ev_start, ev_end))
+                        _drain_prefill_events(h)
+                return value
         t0 = h.now()
         value = original_run(s,batch,*args,**kwargs)
         dur = max(0.0, h.now() - t0)
@@ -2082,10 +2618,10 @@ def _install_scheduler_hooks():
                 dur = float(StateManager.get_current_inference_dur() or 0.0)
             except Exception:
                 dur = 0.0
-        extend_tokens = int(getattr(batch, 'extend_num_tokens', 0) or 0)
+        extend_tokens = extend_tokens or int(getattr(batch, 'extend_num_tokens', 0) or 0)
         if extend_tokens > 0 and dur > 0.0:
             with h.lock:
-                observer(extend_tokens, dur)
+                observer(extend_tokens, dur, avg_context=avg_ctx)
         return value
     @wraps(original_abort)
     def aborted(s,req,*args,**kwargs):
@@ -2145,7 +2681,11 @@ def attach(cache, filename):
     cap=None if cap is None else int(cap)//world
     controller.storage_backend=BudgetStorage(controller.storage_backend,cap,cache.page_size*token_bytes)
     cache.hohlraum_host=None
-    if not cfg.get('enabled',True):return
+    if not cfg.get('enabled',True):
+        if simulated:
+            from hohlraum.experiments.backends.hisim.warmup import install_virtual_writes
+            install_virtual_writes(cache)
+        return
     if cache.cache_controller.write_policy not in ('write_back', 'write_through'):
         raise ValueError('Native Hohlraum requires write_back or write_through')
     for key in ('HOHLRAUM_JOINT_MODELS','HOHLRAUM_MODEL_COUNT','HOHLRAUM_ONLINE_UPDATES',
@@ -2169,12 +2709,147 @@ def attach(cache, filename):
 
 class _HiSimStorage(StagingStorage):
     def __init__(self, residency, backing, page_size, token_bytes):
+        # Read raw config: the vendor PlatformConfig drops extension fields.
+        path = os.environ.get('SGLANG_SIMULATOR_CONFIG_PATH')
+        platform = json.loads(Path(path).read_text()).get('platform', {}) if path else {}
+        self.platform = platform
+        self._bounce_sources = set()
+        self.write_bounce_readable = bool(platform.get('write_bounce_readable', False))
+        self._bounce_pending_keys = Counter()
+        self.bounce_read_hits = 0
+        self._threaded = bool(platform.get('virtual_async_writes')) or os.environ.get('HOHLRAUM_HISIM_ASYNC_WRITE') == '1'
+        self.write_bytes_per_s = float(platform.get('disk_write_bandwidth_gb', 0.707825)) * 1e9
+        if self._threaded and self.write_bytes_per_s <= 0:
+            raise ValueError('virtual async writes require positive disk write bandwidth')
         super().__init__(residency, backing, page_size, token_bytes)
         self._ssd_spans = {}
+        self.virtual_ssd = None
+        if self._threaded:
+            from .virtual_io_runtime import SharedVirtualSSD
+            def workers(key, env, default):
+                raw = platform.get('disk_' + key, platform.get(key, os.environ.get(env, default)))
+                try:
+                    return max(1, int(raw))
+                except (TypeError, ValueError):
+                    return default
+            from .parallel_file_io import (
+                DEFAULT_READ_PRIORITY, DEFAULT_WRITE_YIELD_MAX_S, DEFAULT_WRITE_YIELD_MIN_FREE_FRAC,
+                _parse_bool_env,
+            )
+            priority = platform.get('read_priority', _parse_bool_env('SGLANG_HICACHE_FILE_READ_PRIORITY'))
+            self.virtual_ssd = SharedVirtualSSD(
+                disk_read_bandwidth_gb=float(platform.get('disk_read_bandwidth_gb', 1.0)),
+                disk_write_bandwidth_gb=self.write_bytes_per_s / 1e9,
+                read_workers=workers('read_workers', 'SGLANG_HICACHE_FILE_IO_WORKERS', 8),
+                write_workers=workers('write_workers', 'SGLANG_HICACHE_FILE_WRITE_WORKERS', 4),
+                read_priority=DEFAULT_READ_PRIORITY if priority is None else bool(priority),
+                disk_read_latency_s=float(platform.get('disk_read_latency_s', 0.0)),
+                disk_write_latency_s=float(platform.get('disk_write_latency_s', 0.0)),
+                ssd_calibration=platform.get('ssd_calibration'),
+                exclusive_rw=platform.get('exclusive_rw', False),
+                exclusive_read_quantum_s=platform.get('exclusive_read_quantum_s', 3.0),
+                exclusive_write_quantum_s=platform.get('exclusive_write_quantum_s', 1.0),
+                exclusive_write_trigger_frac=platform.get('exclusive_write_trigger_frac', 0.50),
+                write_yield_max_s=platform.get('write_yield_max_s', os.environ.get(
+                    'SGLANG_HICACHE_FILE_WRITE_YIELD_MAX_S', DEFAULT_WRITE_YIELD_MAX_S)),
+                write_yield_min_free_frac=platform.get('write_yield_min_free_frac', os.environ.get(
+                    'SGLANG_HICACHE_FILE_WRITE_YIELD_MIN_FREE_FRAC', DEFAULT_WRITE_YIELD_MIN_FREE_FRAC)),
+                free_ratio_fn=self._virtual_free_ratio)
+            self.virtual_ssd.configure_bounce_buffer(float(platform.get('write_bounce_buffer_gb', 0.0)))
+            self.virtual_ssd.configure_watermark(
+                float(platform.get('write_watermark_high', 0.0)),
+                float(platform.get('write_watermark_low', 0.50)),
+                float(platform.get('write_max_pending_age_s', 5.0)))
+
+    def _virtual_free_ratio(self):
+        host = self.residency
+        if hasattr(host, '_physical_available') and host.total_tokens > 0:
+            return host._physical_available() / host.total_tokens
+        return 1.0
+
+    def install_virtual_write_handler(self, clock):
+        if not self._threaded or getattr(self, '_virtual_handler_installed', False):
+            return
+        self._virtual_handler_installed = True
+        controller = self.residency.cache.cache_controller
+        from sglang.srt.managers.cache_controller import STORAGE_BATCH_SIZE
+        self.virtual_ssd.batch_size = STORAGE_BATCH_SIZE
+        from .staging_read import install_virtual_clock
+        install_virtual_clock(self.virtual_ssd)
+        controller.handle_backup_operation = lambda: self.poll_virtual_writes(clock())
+        write_storage = controller.write_storage
+        def submit(*args, **kwargs):
+            operation_id = write_storage(*args, **kwargs)
+            self.poll_virtual_writes(clock())
+            return operation_id
+        controller.write_storage = submit
+
+    def poll_virtual_writes(self, now):
+        """Enqueue native operations, then publish only completed virtual IO."""
+        if not self._threaded:
+            return
+        from queue import Empty
+        controller = self.residency.cache.cache_controller
+        if not controller.enable_storage:
+            return
+        if now > self.virtual_ssd.now:
+            self.virtual_ssd.advance_to(now)
+        self._release_bounce_sources()
+        while True:
+            try:
+                op = controller.backup_queue.get_nowait()
+            except Empty:
+                break
+            if op is None:
+                break
+            op_bytes = len(op.host_indices) * self.token_bytes
+            copied = self.virtual_ssd.reserve_bounce(op_bytes, len(op.host_indices) // self.page_size)
+            if copied:
+                self._bounce_sources.add(op.id)
+            pending_keys = tuple(getattr(op, 'hash_value', ()) or ()) if copied and self.write_bounce_readable else ()
+            self._bounce_pending_keys.update(pending_keys)
+            def complete(timestamp, op=op, copied=copied, op_bytes=op_bytes, pending_keys=pending_keys):
+                if not controller.backup_skip:
+                    # A batch can exceed the remaining cap while a single page
+                    # still fits, before admission marks the budget exhausted.
+                    host = self.residency
+                    budget = getattr(host, 'write_budget_bytes', None)
+                    entry = host.inflight.get(getattr(op, 'id', None))
+                    if budget is not None and entry is not None:
+                        entry.write_budget_rejected = (
+                            host.budget_charged_bytes + op_bytes > budget)
+                    controller._page_backup(op)
+                # Publish SSD metadata before retiring the temporary copy.
+                for key in pending_keys:
+                    self._bounce_pending_keys[key] -= 1
+                    if not self._bounce_pending_keys[key]:
+                        del self._bounce_pending_keys[key]
+                if copied:
+                    self.virtual_ssd.bounce_used_bytes -= op_bytes
+                    self._bounce_sources.discard(op.id)
+                controller.ack_backup_queue.put(op)
+            self.virtual_ssd.submit_write(
+                len(op.host_indices) * self.token_bytes, complete,
+                keys=getattr(op, 'hash_value', ()) or (), defer=True,
+                page_bytes=self.page_size * self.token_bytes)
+        self._release_bounce_sources()
+        # Deferred groups stay intact until the next device dispatch, allowing
+        # backups arriving at the same virtual timestamp to coalesce.
+
+    def _release_bounce_sources(self):
+        for operation_id in self._bounce_sources:
+            self.residency.release_bounce_source(operation_id)
+
+    def stats(self):
+        result = super().stats()
+        if self.virtual_ssd is not None:
+            result.update(self.virtual_ssd.bounce_stats())
+        result['bounce_read_hits'] = self.bounce_read_hits
+        return result
 
 
     def exists(self, key):
-        return self.residency.contains(key) or self.backing.exists(key)
+        return key in self._bounce_pending_keys or self.residency.contains(key) or self.backing.exists(key)
 
 
     def batch_get_v2(self, transfers, extra_info=None):
@@ -2188,8 +2863,14 @@ class _HiSimStorage(StagingStorage):
         # Half-open token ranges; the lookup lease pins the source identity.
         lease = self.leases[id(operation)]
         ranges = []
+        lease.bounce_pages = set()
         for i in range(len(lease.keys)):
-            source = 'host_copy' if i in lease.entries else 'storage'
+            bounce = (lease.keys[i] in self._bounce_pending_keys
+                      and not self.backing.exists(lease.keys[i]))
+            if bounce:
+                self.bounce_read_hits += 1
+                lease.bounce_pages.add(i)
+            source = 'host_copy' if i in lease.entries or bounce else 'storage'
             start, end = i*self.page_size, (i+1)*self.page_size
             if ranges and ranges[-1][2] == source:
                 ranges[-1] = (ranges[-1][0], end, source)
@@ -2208,7 +2889,8 @@ class _HiSimStorage(StagingStorage):
         route = getattr(operation, '_sim_read_route', None)
         if route is None:
             page_index = completed // self.page_size
-            return page_index < len(lease.keys) and page_index not in lease.entries
+            return (page_index < len(lease.keys) and page_index not in lease.entries
+                    and page_index not in getattr(lease, 'bounce_pages', ()))
         if route.index >= len(route.steps):
             return False
         start, end, resource, _, _ = route.steps[route.index]
@@ -2225,7 +2907,7 @@ class _HiSimStorage(StagingStorage):
         spans = self.ssd_spans(operation.handle.rid)
         tokens = 0
         for i in range(int(operation.completed_tokens) // self.page_size):
-            if i not in lease.entries:
+            if i not in lease.entries and i not in getattr(lease, 'bounce_pages', ()):
                 start = operation.storage_start + i * self.page_size
                 spans.append((start, start + self.page_size))
                 tokens += self.page_size
@@ -2246,6 +2928,11 @@ class _HiSimStorage(StagingStorage):
     def reset(self):
         super().reset()
         self._ssd_spans.clear()
+        if self.virtual_ssd is not None:
+            self.virtual_ssd.reset()
+        self._bounce_sources.clear()
+        self._bounce_pending_keys.clear()
+        self.bounce_read_hits = 0
 
 
 # Lifecycle/ownership binding only. HiSim owns all execution and timing.
@@ -2254,14 +2941,43 @@ class _HiSimStorage(StagingStorage):
 class HiSimHost(NativeHost):
     def __init__(self, cache, cfg, total_tokens, staging_tokens):
         from sglang_simulator.simulation.manager import StateManager
+        def storage_factory(host, backing, page_size, token_bytes):
+            storage = getattr(cache, '_hisim_warmup_storage', None)
+            if storage is None:
+                return StagingStorage.create(host, backing, page_size, token_bytes, simulated=True)
+            assert storage.backing is backing
+            assert (storage.page_size, storage.token_bytes) == (page_size, token_bytes)
+            storage.residency = host
+            storage.lock = host.lock
+            del cache._hisim_warmup_storage
+            return storage
         super().__init__(cache, cfg, total_tokens, staging_tokens,
                          clock=StateManager.get_global_clock,
-                         storage_factory=partial(StagingStorage.create, simulated=True))
+                         storage_factory=storage_factory)
+        self.storage.install_virtual_write_handler(self.now)
+
+    def poll_virtual_writes(self, now=None):
+        self.storage.poll_virtual_writes(self.now() if now is None else now)
+
+    def _submit_stage_write(self, entry, transition=False):
+        result = super()._submit_stage_write(entry, transition=transition)
+        self.poll_virtual_writes()
+        return result
+
+    def _maintain_staging_headroom(self):
+        self.poll_virtual_writes()
+        return super()._maintain_staging_headroom()
 
     def _drive_host_eviction(self, required_free, tracker, device_frees, host_frees, cache_actions=None):
+        self.poll_virtual_writes()
         if self._in_drive:
             return
         super()._drive_host_eviction(required_free, tracker, device_frees, host_frees, cache_actions)
+        if self.storage._threaded:
+            # Publish completed virtual IO only. Native ACK draining owns the
+            # receipt, host-lock release, and resulting source-page reclamation.
+            self.poll_virtual_writes()
+            return
         if not self.inflight:
             return
         # HiSim's existing storage worker completes writes without advancing
@@ -2286,6 +3002,7 @@ class HiSimHost(NativeHost):
             tracker[ComponentType.FULL] += freed
 
     def _advance_admission(self):
+        self.poll_virtual_writes()
         from sglang_simulator.simulation.sglang.scheduler import C_SchedulerHook
         # Native OFFLINE profiling resets its clock on stop. Idle callbacks
         # after that boundary must not advance the policy's completed epoch.

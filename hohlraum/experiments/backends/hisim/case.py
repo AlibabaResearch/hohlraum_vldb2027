@@ -24,7 +24,7 @@ from hohlraum.experiments.run import policy_config
 def runtime_environment(case):
  # An absolute venv Python path does not activate its command-line tools.
  # Native extensions invoke ninja through PATH; retain system tools as fallback.
- env={k:v for k,v in os.environ.items() if not k.startswith(('HOHLRAUM_','HISIM_','SGLANG_SIMULATOR_')) or k in ('HOHLRAUM_FREEZE_STATISTICS','HOHLRAUM_TAIL_MIN_SAMPLES')}
+ env={k:v for k,v in os.environ.items() if not k.startswith(('HOHLRAUM_','HISIM_','SGLANG_SIMULATOR_')) or k in ('HOHLRAUM_FREEZE_STATISTICS','HOHLRAUM_TAIL_MIN_SAMPLES','HOHLRAUM_HISIM_ASYNC_WRITE')}
  env.update(load(case/'env.json'))
  env['PATH']=os.pathsep.join([str(pathlib.Path(sys.executable).parent),env.get('PATH','')])
  return env
@@ -52,7 +52,7 @@ def main():
  validate_profile(profile)
  protocol=load(args.protocol);warmup=int(protocol['warmup_seconds']);formal=int(protocol['measurement_seconds'])
  validate_measurement_duration(formal)
- if warmup!=3600 or protocol.get('cold_cache_after_warmup',False):a.error('HiSim uses one-hour resident warmup followed by four measured hours')
+ if warmup<0 or protocol.get('cold_cache_after_warmup',False):a.error('HiSim requires nonnegative warmup_seconds and retained warmup cache')
  h=warmup+formal
  if args.concurrency<1:a.error('concurrency must be positive')
  for p in [args.rows,args.dependencies]:

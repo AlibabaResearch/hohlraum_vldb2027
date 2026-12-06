@@ -417,11 +417,11 @@ def bootstrap_at_first_ready(source):
 
 
 def validate_measurement_duration(seconds, *, warmup=False):
-    """Formal performance measurements use the fixed four-hour protocol."""
+    """Allow the two- and four-hour formal protocols, plus one-hour warmup."""
     if warmup and seconds == 3600:
         return
-    if seconds != 14400:
-        raise ValueError('Formal measurements require 14400 seconds (4 hours)')
+    if seconds not in (7200, 14400):
+        raise ValueError('Formal measurements require 7200 or 14400 seconds (2 or 4 hours)')
 
 
 def uniform_warmup_offers(rows, plans, concurrency, warmup_seconds=3600):

@@ -5,6 +5,105 @@ from functools import cache
 from itertools import groupby, islice
 
 
+def install_virtual_clock(ssd):
+    """Observe every HiSim clock mutation without changing vendor sources."""
+    import weakref
+    from sglang_simulator.simulation.manager import StateManager
+    if not hasattr(StateManager, '_hohlraum_ssds'):
+        StateManager._hohlraum_ssds = weakref.WeakSet()
+        for name in ('step_global_clock', 'set_global_clock'):
+            original = getattr(StateManager, name)
+            def advance(cls, value, original=original):
+                result = original(value)
+                now = cls.get_global_clock()
+                for device in tuple(cls._hohlraum_ssds):
+                    # Profiling can reset the epoch; storage.reset owns reset.
+                    if now >= device.now:
+                        device.advance_to(now)
+                return result
+            setattr(StateManager, name, classmethod(advance))
+    StateManager._hohlraum_ssds.add(ssd)
+    ssd.advance_to(StateManager.get_global_clock())
+
+
+def submit_virtual_read(backend, operation, route):
+    """Supply physical byte credits to the native route state machine."""
+    device = backend.virtual_ssd
+    controller = backend.residency.cache.cache_controller
+    from sglang_simulator.simulation.sglang.cache_controller import publish_prefetch_completion
+
+    route.virtual_reads = []
+    route.virtual_cancelled = False
+    def cancel():
+        route.virtual_cancelled = True
+        for handle in route.virtual_reads:
+            device.cancel_read(handle)
+    route.cancel = cancel
+    terminate = operation.mark_terminate
+    def terminate_read(*args, **kwargs):
+        cancel()
+        return terminate(*args, **kwargs)
+    operation.mark_terminate = terminate_read
+
+    def alive():
+        return not route.virtual_cancelled and not operation.is_terminated()
+
+    def advance(duration, index, credit=None):
+        if not alive():
+            cancel()
+            return
+        def estimate(tokens, width, available, bandwidth):
+            if route.index != index:
+                return 0.0, available
+            if credit is not None:
+                return min(tokens, credit / width), available
+            amount = min(tokens, available * bandwidth / width)
+            return amount, amount * width / bandwidth
+        route.advance(duration, backend.token_bytes, estimate)
+        operation.completed_tokens = route.completed
+
+    def enter(at):
+        if not alive():
+            cancel()
+            return
+        route.consume_resident()
+        operation.completed_tokens = route.completed
+        if route.index == len(route.steps):
+            operation.mark_terminate()
+            publish_prefetch_completion(controller, operation)
+            return
+        index = route.index
+        start, end, resource, bandwidth, _ = route.steps[index]
+        size = (end-start-route.progress)*backend.token_bytes
+        if resource == 'storage_read':
+            handle = device.submit_read(size, lambda at: finish(at, index),
+                                        page_bytes=route.page_size*backend.token_bytes)
+            route.virtual_reads.append(handle)
+            served = [0.0]
+            def progress(handle):
+                completed = handle.contiguous_completed_bytes()
+                delta = completed-served[0]
+                served[0] = completed
+                advance(1.0, index, delta)
+            handle.progress_callback = progress
+        else:
+            previous = [at]
+            def progress(now):
+                elapsed = now-previous[0]
+                previous[0] = now
+                advance(elapsed, index)
+            def complete(at):
+                if route.index == index:
+                    advance(1.0, index, (end-start-route.progress)*backend.token_bytes)
+                finish(at, index)
+            device.schedule(size/bandwidth, complete, progress)
+
+    def finish(at, index):
+        if alive() and route.index != index:
+            enter(at)
+
+    enter(device.now)
+
 @dataclass
 class ReadClaim:
     sources: dict
@@ -17,9 +116,10 @@ def metadata_route_type():
 
     class MetadataReadRoute(ReadRoute):
         def consume_resident(self):
-            while self.index < len(self.steps) and self.steps[self.index][2] == 'staging_resident':
-                self.completed = self.steps[self.index][1]
-                self.index += 1
+            def resident(tokens, width, available, bandwidth):
+                return (tokens, 0.0) if bandwidth is None else (0.0, available)
+            super().advance(1.0, 1, resident)
+            self.bytes_by_resource.pop('staging_resident', None)
 
         def advance(self, duration, token_bytes, estimate):
             def advance_step(tokens, width, available, bandwidth):
@@ -43,7 +143,7 @@ class StagingReadTransfers:
         self.cache = host.cache
         self.controller = self.cache.cache_controller
         self.page = self.cache.page_size
-        self.threaded = backend._threaded
+        self.threaded = backend._read_threaded
 
     def install(self):
         drain = self.cache._drain_storage_control_queues_impl
@@ -61,6 +161,13 @@ class StagingReadTransfers:
 
         def put_with_claim(operation, *args, **kwargs):
             lease = self.backend.leases.get(id(operation))
+            if getattr(self.backend, 'virtual_ssd', None) is not None and lease is not None:
+                self.backend.poll_virtual_writes(self.host.now())
+                self.install_simulated_route(operation, lease)
+                if lease.claim is not None:
+                    lease.claim.submitted = True
+                submit_virtual_read(self.backend, operation, operation._sim_read_route)
+                return None
             if lease is not None and lease.claim is not None:
                 if not self.threaded:
                     self.install_simulated_route(operation, lease)
@@ -69,6 +176,16 @@ class StagingReadTransfers:
 
         self.cache._drain_storage_control_queues_impl = drain_with_claims
         self.controller.prefetch_buffer.put = put_with_claim
+        if getattr(self.backend, 'virtual_ssd', None) is not None:
+            native = self.controller.handle_prefetch_operation
+            def virtual_prefetch():
+                self.backend.poll_virtual_writes(self.host.now())
+                # Reuse native hit querying and allocation handoff. Physical
+                # transfers are submitted by put_with_claim, without IO credit.
+                self.controller._sim_read_credit_clock = self.host.now()
+                self.controller._sim_read_credit_s = 0.0
+                return native()
+            self.controller.handle_prefetch_operation = virtual_prefetch
 
     def candidates(self, operation, hashes, lease):
         if (lease is None or lease.claim is not None or
@@ -238,27 +355,30 @@ class StagingReadTransfers:
 
     def install_simulated_route(self, operation, lease):
         from sglang_simulator.simulation.manager import ConfigManager
+        from sglang_simulator.simulation.read_routes import make_route
 
         platform = ConfigManager.get_platform_config()
         steps = []
         hashes = operation.hash_value[:len(operation.host_indices)//self.page]
 
         def resource(index):
-            if hashes[index] in lease.claim.sources:
+            if lease.claim is not None and hashes[index] in lease.claim.sources:
                 return 'resident'
-            return 'copy' if index in lease.entries else 'storage'
+            return 'host_copy' if index in lease.entries else 'storage'
 
         for kind, positions in groupby(range(len(hashes)), resource):
             start, *tail = positions
             end = tail[-1]+1 if tail else start+1
             start, end = start*self.page, end*self.page
-            if kind == 'storage':
-                steps.append((start, end, 'storage_read', platform.disk_read_bandwidth, True))
-            elif kind == 'copy':
-                steps.append((start, end, 'host_read', platform.memory_read_bandwidth, False))
-                steps.append((start, end, 'host_write', platform.memory_write_bandwidth, True))
-            else:
+            if kind == 'resident':
                 steps.append((start, end, 'staging_resident', None, True))
+            else:
+                # Each segment is a complete receive buffer for native route
+                # construction; translate its steps back to operation offsets.
+                route = make_route([(0, end-start, kind)], end-start, self.page,
+                                   platform.disk_read_bandwidth, platform)
+                steps.extend((start+a, start+b, *transfer)
+                             for a, b, *transfer in route.steps)
 
         route = metadata_route_type()(steps, self.page)
         # Make the first physical segment visible to read-pressure accounting

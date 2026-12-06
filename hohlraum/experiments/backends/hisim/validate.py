@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import subprocess
 
+from hohlraum.experiments.common.workload import validate_measurement_duration
+
 
 def validate(data, output, python, *, profile, env):
     root = Path(__file__).resolve().parents[4]
@@ -48,6 +50,7 @@ def validate(data, output, python, *, profile, env):
     horizon = read('horizon')
     result = read('result')
     manifest = result['manifest']
+    validate_measurement_duration(manifest['formal_seconds'])
     budget = warm['formal_budget_bytes_per_rank']
     clock = horizon['observed_clock_s']
     checks = [
@@ -61,8 +64,9 @@ def validate(data, output, python, *, profile, env):
          and activation['resident_hashes_missing_hts'] == 0, 'staging activation and resident history'),
         (manifest['formal_budget_reset'] and budget > 0
          and horizon['progress']['budget_bytes'] == budget, 'formal budget reset'),
-        (manifest['warmup_seconds'] == 3600 and manifest['formal_seconds'] == 14400
-         and horizon['horizon_s'] == 18000 and clock >= 18000, 'full simulated measurement window'),
+        (manifest['warmup_seconds'] >= 0
+         and horizon['horizon_s'] == manifest['warmup_seconds'] + manifest['formal_seconds']
+         and clock >= horizon['horizon_s'], 'full simulated measurement window'),
         (result['completed'] > 0 and result['throughput'] > 0
          and horizon['progress']['completed'] > warm['completed'], 'formal request completion'),
     ]

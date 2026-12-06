@@ -220,13 +220,16 @@ def main():
     parser.add_argument('--policies',nargs='+',choices=['unlimited','budget640','admission-dynamic','staging'],default=['unlimited','budget640','admission-dynamic','staging'])
     parser.add_argument('--staging-gb',type=float,default=30)
     parser.add_argument('--dynamic-capacity',action='store_true')
-    parser.add_argument('--capacity-controller',choices=['throughput','tiered'],help='Select capacity controller mode (default: throughput)')
+    parser.add_argument('--capacity-controller',choices=['throughput','tiered'],help="Select dynamic capacity controller: 'throughput' (refined unified controller, default) or 'tiered' (paper's 5-minute tiered controller)")
     parser.add_argument('--admission-threshold',type=float)
     parser.add_argument('--fixed-admission-threshold',action='store_true')
+    parser.add_argument('--fast-warmup',action='store_true',help='Fast-forward idle warmup gaps during native resident warmup while preserving logical session timing')
     parser.add_argument('--output',type=Path)
     a=parser.parse_args()
     if (a.verify or a.policy_replay) and a.native_installed_sglang:
         parser.error('--native-installed-sglang applies to GPU serving runs only')
+    if (a.verify or a.policy_replay) and a.fast_warmup:
+        parser.error('--fast-warmup applies to native GPU serving runs only')
     if a.admission_threshold is not None and not 0<=a.admission_threshold<=1:parser.error('--admission-threshold must be in [0,1]')
     if a.staging_gb<0:parser.error('--staging-gb must be nonnegative')
     if a.concurrency is not None and a.concurrency<1:parser.error('--concurrency must be positive')
@@ -292,7 +295,7 @@ def main():
     except (OSError,ValueError,KeyError) as e:parser.error(str(e))
     resolved_protocol=output/'protocol.json'
     dump(resolved_protocol,protocol)
-    dump(output/'suite.json',dict(backend=backend,datasets=datasets,seeds=seeds,loads=loads,policies=a.policies,data=str(data),concurrency=a.concurrency,load_points=load_points,staging_GB=a.staging_gb,dynamic_capacity=a.dynamic_capacity,admission_threshold_override=a.admission_threshold,fixed_admission_threshold=a.fixed_admission_threshold,protocol=protocol,python=python,native_installed_sglang=a.native_installed_sglang))
+    dump(output/'suite.json',dict(backend=backend,datasets=datasets,seeds=seeds,loads=loads,policies=a.policies,data=str(data),concurrency=a.concurrency,load_points=load_points,staging_GB=a.staging_gb,dynamic_capacity=a.dynamic_capacity,admission_threshold_override=a.admission_threshold,fixed_admission_threshold=a.fixed_admission_threshold,fast_warmup=a.fast_warmup,protocol=protocol,python=python,native_installed_sglang=a.native_installed_sglang))
     print(f'{backend}: {len(load_points)} load points; policies={a.policies}; serial execution.',flush=True)
     try:
         for point in load_points:
@@ -306,6 +309,7 @@ def main():
             if a.dynamic_capacity:cmd.append('--dynamic-capacity')
             if a.capacity_controller is not None:cmd+=['--capacity-controller',a.capacity_controller]
             if a.fixed_admission_threshold:cmd.append('--fixed-admission-threshold')
+            if a.fast_warmup:cmd.append('--fast-warmup')
             if a.native_installed_sglang:cmd.append('--native-installed-sglang')
             if a.admission_threshold is not None:cmd+=['--admission-threshold',str(a.admission_threshold)]
             subprocess.run(cmd,cwd=ROOT,env=env,check=True)

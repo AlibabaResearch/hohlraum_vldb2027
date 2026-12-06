@@ -30,11 +30,13 @@ class StagingPolicy:
         self.histogram = [0] * 100
         self.override_count = 0
         self.threshold_log = []
-        self.next_tick = float(cfg.get('threshold_period_s', 1800.))
         self.dynamic_admission = bool(cfg.get("dynamic_admission_threshold", False))
         if self.dynamic_admission:
-            self._init_admission_feedback(host.admission_threshold, cfg.get("duration_s",14400),
-                                          cfg.get("threshold_period_s",1800), cfg.get("threshold_window_s",1800))
+            self._init_admission_feedback(
+                host.admission_threshold, cfg.get("duration_s", 14400),
+                cfg.get("threshold_period_s", 1800), cfg.get("threshold_window_s", 1800),
+                start_s=cfg.get("threshold_start_s", 0.0),
+            )
 
     def accepts_staging(self, node):
         """Reject existing SSD copies before transferring read ownership."""
@@ -193,6 +195,32 @@ class StagingPolicy:
         self.selections+=1
         return host.stage[selected]
 
+    def choose_expired(self):
+        """Return the highest-priority already-expired legal staging tail (0 SSD write), or None."""
+        host = self.host
+        if (host.residency_policy != 'joint_hts' or host.lifecycle is None
+                or host._staging_return_flush or host._budget_exhausted()):
+            return None
+        now, snapshot = self._ranking_snapshot(host.now())
+        roles = self._exit_roles()
+        candidates = [key for key in roles[1]
+                      if (entry := host.stage.get(key)) is not None
+                      and entry.operation is None and not entry.read_pins
+                      and not host.has_resident_descendant(key)]
+        if not candidates:
+            return None
+        threshold = host.admission_threshold
+        profiles = self._rank_profiles(candidates, now, snapshot)
+        discardable = [key for key in candidates
+                       if profiles[key][0] < threshold
+                       and host.sli.pending.get(key, 0) == 0
+                       and not self.protect_head(key, profiles[key][0], threshold)]
+        if not discardable:
+            return None
+        selected = max(discardable, key=lambda key: (-profiles[key][0], host.sli.ids[key]))
+        self.selections += 1
+        return host.stage[selected]
+
 
     def decisions(self,keys,now,record=False):
         now,snapshot=self._ranking_snapshot(now)
@@ -213,7 +241,10 @@ class StagingPolicy:
         page_bytes=self.host.ssd_backend.page_bytes
         budget=self.host.write_budget_bytes
         if budget is None:raise ValueError('Dynamic admission requires a finite write budget')
-        row=self._update_admission(now,self.host.admission_threshold,self.host.budget_charged_bytes//page_bytes,budget//page_bytes)
+        row=self._update_admission(
+            now, self.host.admission_threshold, self.host.budget_charged_bytes//page_bytes,
+            budget//page_bytes, cutover=self.host.budget_exhausted_at_s is not None,
+        )
         row.update(scheduled_t=scheduled,page_bytes=page_bytes)
         self.host.admission_threshold=row['after']
         self.host.sli.set_threshold(row['after'])
@@ -221,8 +252,7 @@ class StagingPolicy:
         if self.cfg.get('stats_path'):
             import json
             with open(self.cfg['stats_path']+'.threshold.jsonl','a') as trace:trace.write(json.dumps(row)+'\n')
-        period=self.cfg.get('threshold_period_s',1800.)
-        while self.next_tick<=now:self.next_tick+=period
+        while self.next_tick<=now:self.next_tick+=self._admission_period
 
     def retire(self, entry, copied, *, rejected_on_entry=False):
         host = self.host
@@ -296,19 +326,22 @@ class StagingPolicy:
 
 
     # Dynamic admission: demand tracking and threshold feedback.
-    def _init_admission_feedback(self, initial, duration, period=1800, window=1800):
-        assert 0 <= initial <= 1 and duration > 0 and (period > 0) and (window > 0)
+    def _init_admission_feedback(self, initial, end_s, period=1800, window=1800, *, start_s=0.0):
+        assert 0 <= initial <= 1 and 0 <= start_s < end_s and period > 0 and window > 0
         self._admission_initial = initial
-        self._admission_duration = duration
+        self._admission_end = end_s
+        self._admission_duration = end_s - start_s
         self._admission_period = period
         self._admission_window = window
         self._admission_bins = {}
         self._admission_counts = [0] * 21
         self._admission_first = None
+        self._first_charged_tick = None
         self._admission_events = 0
-        self._admission_history = deque([(0.0, 0)])
-        self._admission_streak = 0
-        self._admission_pending_target = None
+        self._admission_history = deque([(start_s, 0)])
+        self._nominal_since = start_s
+        self._nominal_write_rate_peak = 0.0
+        self.next_tick = start_s + period
 
     def _observe_admission(self, key, score, now):
         if self._admission_first is None:
@@ -321,73 +354,105 @@ class StagingPolicy:
         self._admission_bins[key] = j
         self._admission_counts[j] += 1
 
-    def _update_admission(self, now, before, used, budget):
+    def _update_admission(self, now, before, used, budget, *, cutover=False):
         remaining = max(0, budget - used)
+        if used and self._first_charged_tick is None:
+            self._first_charged_tick = now
         self._admission_history.append((now, used))
         while len(self._admission_history) > 1 and self._admission_history[1][0] <= now - self._admission_window:
             self._admission_history.popleft()
-        span = now - max(self._admission_history[0][0], self._admission_first if self._admission_first is not None else now)
+        window_start = max(self._admission_history[0][0],
+                           self._admission_first if self._admission_first is not None else now)
+        span = now - window_start
         recent_writes = used - self._admission_history[0][1]
         long_span = 0 if self._admission_first is None else now - self._admission_first
         target = before
-        after = before
         ratio = None
         projected = None
-        pressure = False
-        reason = 'hold'
-        if now >= self._admission_duration:
+        write_rate = None
+        reserve_pages = None
+        seconds_left = self._admission_end - now
+        pace_balance = remaining - budget * max(0.0, seconds_left) / self._admission_duration
+        if seconds_left <= 0:
             reason = 'budget_period_end'
         elif not remaining:
             reason = 'budget_exhausted'
+        elif cutover:
+            reason = 'budget_cutover'
         elif self._admission_first is None or span < self._admission_period:
             reason = 'warmup'
+        elif long_span < self._admission_window:
+            reason = 'warmup_window'
         else:
-            ratio = recent_writes / span * (self._admission_duration - now) / remaining
+            write_rate = recent_writes / span
+            available_rate = remaining / seconds_left
+            ratio = write_rate / available_rate
+            if (before == self._admission_initial and span >= self._admission_window
+                    and window_start >= self._nominal_since):
+                self._nominal_write_rate_peak = max(self._nominal_write_rate_peak, write_rate)
             rates = [0.0] * 21
             suffix = 0
             for j in range(20, -1, -1):
                 suffix += self._admission_counts[j]
                 rates[j] = suffix / max(1.0, long_span)
-            (proposed, pressure, projected) = self._select_threshold(before, self._admission_initial, rates, remaining, self._admission_duration - now, ratio)
-            if long_span < self._admission_window:
-                reason = 'warmup_window'
+            target, pressure, projected, reserve_pages = self._select_threshold(
+                before, self._admission_initial, rates, seconds_left, available_rate,
+                write_rate, pace_balance, budget / self._admission_duration,
+                self._nominal_write_rate_peak, self._admission_window,
+            )
+            # A partly empty cache can initially make SSD demand look low.
+            # Estimate it over a full window after writes start, or require
+            # sustained observations that all candidates fit with zero writes.
+            if self._first_charged_tick is None:
+                can_relax = target == 0 and long_span >= 2 * self._admission_window
             else:
-                target = proposed
-                reason = 'approach_normal_pending' if pressure else 'long_demand_surplus_pending'
-            direction = -1 if target < before - 1e-12 else 1 if target > before + 1e-12 else 0
-            if not direction:
-                self._admission_streak = 0
-                self._admission_pending_target = None
+                can_relax = now - self._first_charged_tick >= self._admission_window
+            if target < before - 1e-12 and not can_relax:
+                reason = 'observe_write_demand'
+                target = before
+            elif abs(target - before) <= 1e-12:
                 reason = 'hold_target'
+                target = before
             else:
-                self._admission_streak = self._admission_streak + 1 if self._admission_pending_target is not None and (self._admission_pending_target > before) == (target > before) else 1
-                self._admission_pending_target = target
-                # Apply established headroom at this tick; rising pressure still needs confirmation.
-                if direction < 0 or self._admission_streak >= 2:
-                    assert -1e-12 <= target <= self._admission_initial + 1e-12
-                    after = max(0.0, min(self._admission_initial, target))
-                    self._admission_streak = 0
-                    self._admission_pending_target = None
-                    reason = 'approach_normal' if pressure else 'long_demand_surplus'
-        return dict(t=now, before=before, after=after, target=target, reason=reason, recent_ratio=ratio, long_normal_projected=projected, unique_cumulative_candidates=len(self._admission_bins), candidate_events=self._admission_events, window_writes=recent_writes, window_span=span, long_span=long_span, used_pages=used, remaining_pages=remaining, ceiling=self._admission_initial)
+                reason = 'restore_nominal' if pressure else 'long_demand_surplus'
+                if target == self._admission_initial:
+                    self._nominal_since = now
+        return dict(t=now, before=before, after=target, target=target, reason=reason,
+                    recent_ratio=ratio, long_normal_projected=projected,
+                    charged_write_rate=write_rate, pace_balance_pages=pace_balance,
+                    first_charged_tick=self._first_charged_tick,
+                    nominal_rate_peak=self._nominal_write_rate_peak,
+                    nominal_reserve_pages=reserve_pages,
+                    unique_cumulative_candidates=len(self._admission_bins),
+                    candidate_events=self._admission_events, window_writes=recent_writes,
+                    window_span=span, long_span=long_span, used_pages=used,
+                    remaining_pages=remaining, ceiling=self._admission_initial)
 
     @staticmethod
-    def _select_threshold(before, normal, rates, remaining, seconds_left, recent_ratio):
-        k = max(0, min(20, math.ceil(normal * 20 - 1e-09)))
-        projected = rates[k] * seconds_left
-        pressure = recent_ratio > 1.2 or projected > remaining
-        target = before
+    def _select_threshold(before, normal, rates, seconds_left, available_rate,
+                          write_rate, pace_balance, budget_rate, peak_rate, window):
+        normal_bin = math.ceil(normal * 20 - 1e-9)
+        active_bin = math.ceil(before * 20 - 1e-9)
+        nominal_rate = rates[normal_bin]
+        projected = nominal_rate * seconds_left
+        # The candidate histogram only counts terminal KV pages. Include
+        # additional charged writes, such as the prefix copies of an admitted head.
+        extra_rate = max(0.0, write_rate - rates[active_bin])
+        # Reserve nominal demand, including one feedback window of uncertainty,
+        # before committing budget to additional candidates below the threshold.
+        reserve_rate = max(nominal_rate + extra_rate, budget_rate, peak_rate)
+        reserve_pages = reserve_rate * (seconds_left + min(window, seconds_left))
+        pressure = (pace_balance < 0 or write_rate > 1.2 * available_rate
+                    or nominal_rate + extra_rate > available_rate)
         if pressure:
-            if before < normal:
-                target = min(normal, before + 0.05)
-            elif before > normal:
-                target = max(normal, before - 0.05)
-        else:
-            target = normal
-            for j in range(21):
-                if j * 0.05 > normal + 1e-12:
-                    break
-                if rates[j] * seconds_left <= remaining:
-                    target = j * 0.05
-                    break
-        return (target, pressure, projected)
+            # Restore the nominal threshold at this tick to protect the
+            # remaining budget from a sustained period of relaxed admission.
+            return normal, True, projected, reserve_pages
+        for j in range(21):
+            threshold = j * 0.05
+            if threshold >= normal - 1e-12:
+                break
+            additional_pages = (rates[j] - nominal_rate) * seconds_left
+            if reserve_pages + additional_pages <= available_rate * seconds_left:
+                return threshold, False, projected, reserve_pages
+        return normal, True, projected, reserve_pages

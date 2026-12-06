@@ -65,9 +65,19 @@ def restore_resident_history(host, events, origin, now, engine_requests):
             marker=int(self.meta['root']).to_bytes(4,'big')+int(self.meta['prefix_blocks'][i]).to_bytes(8,'big')
             return [16+b for b in marker]+[7]*(1024-len(marker))
 
-    active={};seen=set()
-    for event in sorted(events,key=lambda e:e['monotonic']):
-        stamp=event['monotonic']-origin;rid=event['rid']
+    active={};seen=set();ready_stamps={}
+    stamped=[]
+    for idx,event in enumerate(events):
+        if 'logical_s' in event:
+            stamp=float(event['logical_s'])
+            if event['kind']=='complete':
+                stamp=min(stamp,now)
+        else:
+            stamp=event['monotonic']-origin
+        stamped.append((stamp,idx,event))
+    stamped.sort(key=lambda item:(item[0],item[1]))
+    for stamp,_,event in stamped:
+        rid=event['rid']
         if stamp > now+1e-6:
             raise ValueError('Warmup history contains a future event')
         if event['kind']=='ready':
@@ -80,9 +90,11 @@ def restore_resident_history(host, events, origin, now, engine_requests):
             hashes=host.sli.hashes_for_request(req,host.cache.page_size)
             host.sli.bind_input_prefixes(req,hashes)
             host.staging_policy.observe((meta['root'],meta['owner']),hashes)
-            active[rid]=req
+            active[rid]=req;ready_stamps[rid]=stamp
         elif event['kind']=='complete':
             req=active.pop(rid)
+            if rid in ready_stamps and stamp < ready_stamps[rid]:
+                stamp=ready_stamps[rid]
             host.sli.check(host.sli.lib.hh_clock(host.sli.ptr,host.sli.sid(host.sli.metadata(req)),stamp,1))
         else:
             raise ValueError('Unknown warmup history event')

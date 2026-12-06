@@ -65,11 +65,14 @@ class NativeFeedback:
                 raise RuntimeError('Timed out waiting for all ranks: '+prefix)
             await asyncio.sleep(.05)
 
-    def notify_ready(self, req):
+    def notify_ready(self, req, logical_s=None):
         meta = req.sampling_params.custom_params['hohlraum']
         length = req.input_length if hasattr(req, 'input_length') else len(req.input_ids)
-        self.ready.write(json.dumps(dict(rid=req.rid, meta=meta, monotonic=time.monotonic(),
-                                        input_length=length,page_size=1024))+'\n')
+        row = dict(rid=req.rid, meta=meta, monotonic=time.monotonic(),
+                   input_length=length, page_size=1024)
+        if logical_s is not None:
+            row['logical_s'] = float(logical_s)
+        self.ready.write(json.dumps(row)+'\n')
 
     async def activate(self, config, origin, end_seconds):
         token=str(time.monotonic_ns())
@@ -172,6 +175,7 @@ def install(directory):
         pool=tree.cache_controller.mem_pool_host.anchor_entry.host_pool
         free_before=pool.available_size();history=None
         if cfg.get('enabled',True):
+            cfg['threshold_start_s']=event['end_seconds']-cfg['duration_s']
             cfg['duration_s']=event['end_seconds']
             host=create_host(tree,cfg,NativeHost)
             host.started_at=event['origin']
@@ -190,6 +194,7 @@ def install(directory):
             backend.reset_budget(None if cap is None else int(cap)//tree.tp_world_size)
         s._experiment_formal=True
         s._experiment_warm_history.clear();s._experiment_engine_requests.clear()
+        s._experiment_warm_ready_times.clear()
         rank_report(s,'activated',event['token'],dict(warmup_write_bytes=warm_bytes,
             formal_budget_bytes_per_rank=backend.validation_cap,history=history,
             kv_preserved=True,physical_free_before=free_before,physical_free_after=free_before))
@@ -207,6 +212,7 @@ def install(directory):
             s._experiment_warm_history=[]
             s._experiment_warm_rids=set()
             s._experiment_warm_completed=set()
+            s._experiment_warm_ready_times={}
             s._experiment_engine_requests={}
             s._experiment_completion_events=[]
             s._experiment_formal=os.environ.get('HOHLRAUM_RESIDENT_WARMUP')!='1'
@@ -215,7 +221,13 @@ def install(directory):
                 rid=event['rid']
                 if not s._experiment_formal and rid in s._experiment_warm_rids:
                     if rid not in s._experiment_warm_completed:
-                        s._experiment_warm_history.append(event)
+                        ready_times = s._experiment_warm_ready_times.get(rid)
+                        if ready_times is not None:
+                            ready_logical, ready_wall = ready_times
+                            logical_complete = ready_logical + max(0.0, float(event['monotonic']) - ready_wall)
+                            s._experiment_warm_history.append(dict(event, logical_s=logical_complete))
+                        else:
+                            s._experiment_warm_history.append(event)
                         s._experiment_warm_completed.add(rid)
                         s._experiment_engine_requests.pop(rid,None)
                 if host is not None:
@@ -253,6 +265,8 @@ def install(directory):
                     monotonic=time.monotonic(), history=report))
                 continue
             if not s._experiment_formal:
+                if 'logical_s' in event:
+                    s._experiment_warm_ready_times[event['rid']] = (float(event['logical_s']), float(event['monotonic']))
                 s._experiment_warm_history.append(dict(event,kind='ready'))
                 s._experiment_warm_rids.add(event['rid'])
             if host is not None:

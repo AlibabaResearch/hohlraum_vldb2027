@@ -16,6 +16,7 @@ import random
 import shutil
 
 from hohlraum.experiments.resources import digest
+from .bundled_json import write_bundled_json
 from .rebuild_playing_trace import (
     CONTRACT, PAGE, build_trajectory, cache_read_boundary,
     page_align_hourly_requests, provider_cache_reads, shared_pages,
@@ -163,7 +164,7 @@ def export(data, folds, output, seed, concurrencies, *, published=None):
     dump(output / 'selection.json', selection)
     dependencies_path = output / 'dependencies.json'
     with dependencies_path.open('w') as stream:
-        json.dump(dependencies, stream)
+        write_bundled_json(stream, dependencies)
     deps_sha256 = digest(dependencies_path)
     if published is not None:
         source, reference = published
@@ -180,14 +181,10 @@ def export(data, folds, output, seed, concurrencies, *, published=None):
         else:
             point = reference['load_points'][str(concurrency)]
             offers = read_published_offers(source / point['rows'], point['rows_sha256'], independent)
+        for row in rows:
+            row['root_offer'] = offers.get(row['root'], 0.)
         with rows_path.open('w') as stream:
-            stream.write('[')
-            for index, row in enumerate(rows):
-                row['root_offer'] = offers.get(row['root'], 0.)
-                if index:
-                    stream.write(',')
-                stream.write(json.dumps(row, separators=(',', ':')))
-            stream.write(']\n')
+            write_bundled_json(stream, rows)
         rows_sha256 = digest(rows_path)
         if published is not None and rows_sha256 != point['rows_sha256']:
             raise ValueError(f'Reconstructed rows differ from the published seed {seed}, concurrency {concurrency}')

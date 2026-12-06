@@ -23,7 +23,7 @@ def hisim_request_metrics(requests, start, end):
     return dict(
         completed=len(formal),
         throughput=sum(row['input_length'] for row in formal) / seconds,
-        goodput=e2e,
+        goodput=engine,
         engine_goodput10_input_tokens_s=engine,
         e2e_goodput10_input_tokens_s=e2e,
         ttft_p90_s=p90,

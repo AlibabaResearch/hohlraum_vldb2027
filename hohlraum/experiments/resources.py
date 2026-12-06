@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import tarfile
 import tempfile
 
@@ -31,6 +33,25 @@ def install_archive(archive, destination, expected_sha256):
                 if path.is_absolute() or '..' in path.parts or not (member.isfile() or member.isdir()):
                     raise ValueError('Unsafe resource archive member: '+member.name)
             package.extractall(unpacked, members=members)
+        groups = {}
+        for source in unpacked.rglob('*'):
+            match = re.fullmatch(r'(.+)\.part([0-9]{2})', source.name)
+            if source.is_file() and match:
+                target = source.with_name(match[1])
+                groups.setdefault(target, []).append((int(match[2]), source))
+        for target, parts in groups.items():
+            parts.sort()
+            if len(parts) < 2 or [index for index, _ in parts] != list(range(len(parts))):
+                raise ValueError('Non-contiguous resource archive parts: '+str(target.relative_to(unpacked)))
+            if target.exists():
+                raise ValueError('Resource archive parts collide with member: '+str(target.relative_to(unpacked)))
+        for target, parts in groups.items():
+            with target.open('xb') as output:
+                for _, source in parts:
+                    with source.open('rb') as stream:
+                        shutil.copyfileobj(stream, output, length=8 << 20)
+            for _, source in parts:
+                source.unlink()
         files = [p for p in unpacked.rglob('*') if p.is_file()]
         for source in files:
             target = destination/source.relative_to(unpacked)
@@ -47,17 +68,30 @@ def install_archive(archive, destination, expected_sha256):
 
 
 def ensure_resources(data, backend, *, manifest=MANIFEST):
+    data = Path(data)
     resources = json.loads(Path(manifest).read_text())
     resource = resources['serving']
     simulator_files = resources['hisim']['files'] if backend == 'hisim' else {}
     required = (['runtime/priors/agentx', *simulator_files] if simulator_files
                 else resource['required_paths'])
-    if not all((data/path).exists() for path in required):
-        archive = (Path(manifest).resolve().parent / resource['archive']).resolve()
+    archives = resource.get('archives', [resource])
+    for entry in archives:
+        paths = entry.get('required_paths', resource['required_paths'])
+        if backend == 'hisim':
+            paths = required if 'archives' not in resource else [
+                needed for needed in required if any(
+                    Path(path).is_relative_to(needed) or Path(needed).is_relative_to(path)
+                    for path in paths)]
+        if not paths or all((data/path).exists() for path in paths):
+            continue
+        archive = (Path(manifest).resolve().parent / entry['archive']).resolve()
         if not archive.is_file():
             raise ValueError('Missing bundled resource: '+str(archive))
         print('Extracting bundled experiment inputs...', flush=True)
-        install_archive(archive, data, resource['sha256'])
+        install_archive(archive, data, entry['sha256'])
+        for path in paths:
+            if not (data/path).exists():
+                raise ValueError('Missing required experiment input: '+str(data/path))
     for path in required:
         if not (data/path).exists():
             raise ValueError('Missing required experiment input: '+str(data/path))

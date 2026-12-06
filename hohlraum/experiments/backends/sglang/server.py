@@ -24,6 +24,8 @@ def install_native_attachment(cache_type, attach):
 
 
 if os.environ.get('HOHLRAUM_CONFIG'):
+    from hohlraum.core.parallel_file_io import install as install_parallel_file_io
+    install_parallel_file_io()
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from hohlraum.core.staging_storage import attach
     install_native_attachment(UnifiedRadixCache, attach)

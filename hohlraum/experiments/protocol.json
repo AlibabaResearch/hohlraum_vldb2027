@@ -15,9 +15,9 @@
   "agentx": {
     "sample_roots": 150,
     "concurrency": {
-      "94266": [6, 28, 36],
-      "94267": [3, 30, 38],
-      "94268": [13, 32, 36]
+      "94266": [6, 29, 30],
+      "94267": [3, 31, 32],
+      "94268": [13, 33, 34]
     }
   },
   "playing": {
@@ -28,9 +28,9 @@
       65
     ],
     "concurrency": {
-      "94266": [19, 36, 38],
-      "94267": [19, 34, 38],
-      "94268": [19, 34, 36]
+      "94266": [19, 37, 39],
+      "94267": [19, 38, 39],
+      "94268": [19, 36, 37]
     }
   },
   "scoring_clock": "client_ready_to_completion_excluded",
@@ -39,10 +39,10 @@
   "admission_window_seconds": 1800,
   "capacity_control": {
     "mode": "throughput",
-    "period_s": 60,
-    "window_s": 300,
-    "step_fraction": 0.025,
-    "min_read_fraction": 0.25
+    "period_s": 300,
+    "step_fraction": 0.05,
+    "min_read_fraction": 0.25,
+    "max_staging_gb": 100.0
   },
   "tiered_capacity_control": {
     "mode": "tiered",

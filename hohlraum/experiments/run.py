@@ -50,8 +50,8 @@ def select_capacity_control(protocol, controller=None):
     if controller == 'throughput':
         if current.get('mode') != 'throughput' or 'expansion_thresholds' in current:
             protocol['capacity_control'] = dict(
-                mode='throughput', period_s=60, window_s=300,
-                step_fraction=0.025, min_read_fraction=float(current.get('min_read_fraction', 0.25)),
+                mode='throughput', period_s=300,
+                step_fraction=0.05, min_read_fraction=float(current.get('min_read_fraction', 0.25)),
             )
     elif controller == 'tiered':
         if 'expansion_thresholds' not in current:
@@ -130,10 +130,11 @@ def main():
     p.add_argument('--policies',nargs='+',choices=['unlimited','budget640','admission-dynamic','staging'],default=['unlimited','budget640','admission-dynamic'])
     p.add_argument('--staging-gb',type=float,default=30)
     p.add_argument('--dynamic-capacity',action='store_true',help='Enable capacity controller for staging policy; initial size is --staging-gb')
-    p.add_argument('--capacity-controller',choices=['throughput','tiered'],help='Select capacity controller mode (default: protocol capacity_control, throughput)')
+    p.add_argument('--capacity-controller',choices=['throughput','tiered'],help="Select dynamic capacity controller: 'throughput' (refined unified controller, default) or 'tiered' (paper's 5-minute tiered controller)")
     p.add_argument('--admission-threshold',type=float,help='Explicit threshold override recorded in the protocol')
     p.add_argument('--fixed-admission-threshold',action='store_true',help='Keep the configured threshold constant for a controlled comparison')
     p.add_argument('--uniform-warmup-arrivals',action='store_true',help='Spread initial roots over the warmup hour without changing within-root delays')
+    p.add_argument('--fast-warmup',action='store_true',help='Fast-forward idle warmup gaps during native resident warmup while preserving logical session timing')
     p.add_argument('--warmup-checkpoint',type=Path,help='Reuse an existing warmup client_checkpoint.json when cold_cache_after_warmup is true')
     p.add_argument('--native-installed-sglang',action='store_true',
                    help='Use the current environment’s SGLang build for native serving')
@@ -202,6 +203,8 @@ def main():
         call(['c++','-O2','-std=c++17','-shared','-fPIC','-I'+str(ROOT/'hohlraum/core/cpp'),str(ROOT/'hohlraum/core/cpp/sli_bridge.cpp'),'-o',str(library)])
     checkpoint=a.output/'warmup/client_checkpoint.json'
     resident_warmup=not protocol['cold_cache_after_warmup']
+    if a.fast_warmup and (a.backend!='sglang' or not resident_warmup or protocol['warmup_seconds']<=0):
+        p.error('--fast-warmup requires native sglang resident warmup with positive warmup_seconds')
     if a.warmup_checkpoint is not None:
         if resident_warmup or a.backend!='sglang':
             p.error('--warmup-checkpoint requires native sglang with cold_cache_after_warmup=true')
@@ -236,6 +239,9 @@ def main():
         # Profiles explicitly request trace context lengths; synthetic replay
         # does not evaluate model quality beyond its trained context window.
         env.setdefault('SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN','1')
+        # Each native case owns a fresh private SSD directory; avoid redundant
+        # per-page os.path.exists/scandir RPCs across all policies equally.
+        env.setdefault('SGLANG_HICACHE_FILE_EXACT_INDEX','1')
         if resident_warmup:env['HOHLRAUM_RESIDENT_WARMUP']='1'
         if cfg['enabled']:
             env.update(lifecycle_environment(assets['priors']))
@@ -259,6 +265,7 @@ def main():
                 if deps:cmd+=['--dependencies',deps]
                 if resident_warmup:
                     cmd+=['--warmup-seconds',str(protocol['warmup_seconds']),'--formal-policy',str(case/'formal-policy.json')]
+                    if a.fast_warmup:cmd+=['--fast-warmup']
                 elif warm:cmd+=['--save-checkpoint']
                 else:cmd+=['--checkpoint',str(checkpoint)]
                 cmd+=['--final-snapshot']

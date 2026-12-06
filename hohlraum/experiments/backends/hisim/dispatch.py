@@ -14,18 +14,16 @@ from hohlraum.experiments.common.backpressure import QueueDelayAdmission, queue_
 
 def reset_formal_admission(host, start_s):
     """Reset experiment feedback at measurement start, honoring policy config."""
-    from collections import deque
     cfg=host.cfg
     threshold=float(cfg.get('threshold',.7))
     dynamic=bool(cfg.get('dynamic_admission_threshold',False))
     policy=host.staging_policy
     policy.dynamic_admission=dynamic
     if dynamic:
-        period=float(cfg.get('threshold_period_s',1800.))
         policy._init_admission_feedback(threshold,cfg.get('duration_s',14400),
-                                        period,cfg.get('threshold_window_s',1800.))
-        policy._admission_history=deque([(float(start_s),0)])
-        policy.next_tick=float(start_s)+period
+                                        cfg.get('threshold_period_s',1800.),
+                                        cfg.get('threshold_window_s',1800.),
+                                        start_s=float(start_s))
     host.admission_threshold=threshold
     host.sli.set_threshold(threshold)
     assert host.admission_threshold==threshold and policy.dynamic_admission==dynamic
@@ -111,7 +109,11 @@ def install(manifest, contract, rows):
             values.append(source.next_time())
         if source is not None and source.request_admission.can_release():
             values.append(StateManager.get_global_clock())
-        return min(min(values), horizon)
+        cap = horizon
+        warmup_end = manifest['warmup_seconds']
+        if warmup_end > 0 and StateManager.get_global_clock() < warmup_end:
+            cap = min(cap, warmup_end)
+        return min(min(values), cap)
 
     def reset(self):
         source = getattr(self, '_source', None)
@@ -199,6 +201,12 @@ def install_horizon(manifest, rows, output):
             return
         tree = scheduler.tree_cache
         host = getattr(tree, 'hohlraum_host', None)
+        if host is not None:
+            host.poll_virtual_writes(now)
+        else:
+            warmup_storage = getattr(tree, '_hisim_warmup_storage', None)
+            if warmup_storage is not None:
+                warmup_storage.poll_virtual_writes(now)
         backend = host.ssd_backend if host is not None else tree.cache_controller.storage_backend
         assert isinstance(backend, BudgetStorage), type(backend)
         if host is not None:

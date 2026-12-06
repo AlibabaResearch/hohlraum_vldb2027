@@ -35,33 +35,110 @@ concurrencies, the runner uses that seed's medium arrival plan.
 
 | Dataset | Reference seed | Low | Medium | High |
 |---|---:|---:|---:|---:|
-| AgentX | 94266 | 6 | 28 | 36 |
-| AgentX | 94267 | 3 | 30 | 38 |
-| AgentX | 94268 | 13 | 32 | 36 |
-| Playing | 94266 | 19 | 36 | 38 |
-| Playing | 94267 | 19 | 34 | 38 |
-| Playing | 94268 | 19 | 34 | 36 |
+| AgentX | 94266 | 6 | 29 | 30 |
+| AgentX | 94267 | 3 | 31 | 32 |
+| AgentX | 94268 | 13 | 33 | 34 |
+| Playing | 94266 | 19 | 37 | 39 |
+| Playing | 94267 | 19 | 38 | 39 |
+| Playing | 94268 | 19 | 36 | 37 |
 
 Each load point compares unlimited writes, a 640 GB baseline, admission-only,
-and fixed 30 GB staging. To run dynamic capacity from 30 GB, add
-`--policies staging --staging-gb 30 --dynamic-capacity` (this uses the unified
-marginal-throughput controller by default; pass `--capacity-controller tiered`
-to select the legacy tiered controller). See `./run.sh --help` for workload and
-runtime options.
+and staging with a fixed 30 GB pool. Dynamic capacity is off by default.
+To enable it from 100 GB in the main comparison or 30 GB in the capacity study, add
+`--policies staging --staging-gb 100 --dynamic-capacity`. Both dynamic capacity
+controllers are included:
+
+- **Unified marginal-throughput controller (`--capacity-controller throughput`, default)**:
+  `hohlraum/core/unified_capacity_controller.py` (`capacity_control` in
+  `hohlraum/experiments/protocol.json`), with `period_s=300`,
+  `step_fraction=0.05`, `min_read_fraction=0.25`, and `max_staging_gb=100.0`.
+  It compares read pressure and write-saving residency in GPU
+  prefill-equivalent tokens/s.
+- **Paper's tiered controller (`--capacity-controller tiered`)**:
+  `hohlraum/core/capacity_controller.py` (`tiered_capacity_control` in
+  `hohlraum/experiments/protocol.json`), the five-minute, eight-window
+  trend-history tiered controller described in the paper.
+
+See `./run.sh --help` for workload and runtime options.
 
 Each run starts with empty caches and uses full admission during a one-hour
 warmup. The four-hour measurement retains the warmup KV and resets the write
 budget. Writes during the budget cutover are reported separately from budgeted
 writes and included in total physical writes. Staging writes from the head and
-discards from the tail. Client backpressure uses a 10-second median engine
-queue wait and a 16-request engine waiting-queue limit.
+discards from the tail.
 
-Results and resolved settings are saved under `results/`. Use `summary.csv` to
-compare input throughput, 10-second goodput, and P90 TTFT. P90 TTFT includes
-client-side queueing. Goodput uses engine timing when available and records its
-timing scope. Native SSD write counters are in each run's `client/server-final.json`.
-Performance depends on how much reuse falls outside DRAM, when the SSD budget
-runs out, and how quickly SSD reads can be served.
+### Measurement scope
+
+The workload models online scheduling in a multi-machine cluster, scaled to
+the compute capacity of one two-GPU node. Active-root limits and client
+backpressure (a 10-second median engine queue-wait threshold and a 16-request
+waiting-queue limit) represent upstream cluster routing and throttling.
+Overloaded instances stop admitting new bursts. External client queue wait
+therefore reflects that upstream policy as well as engine speed.
+
+The primary 10-second goodput counts input tokens from requests whose serving
+latency is at most 10 seconds, divided by the measurement duration. It excludes
+external client queue wait. In native runs, this latency runs from client
+admission to response completion. This scope measures single-node serving
+capacity and KV-storage behavior under the cluster-scaled workload. End-to-end
+TTFT includes external client queue wait and is retained strictly for diagnosis
+of queueing and backpressure. Results and resolved
+settings are saved under `results/`; `summary.csv` reports input throughput,
+10-second goodput, and diagnostic P90 end-to-end TTFT. Native SSD write counters
+are in each run's `client/server-final.json`.
+
+## Dynamic capacity control and storage I/O
+
+The unified controller aims to keep capacity stable and correct poor initial
+settings, including very large or very small staging pools. It shrinks staging
+under host-memory pressure and releases all staging capacity when the write
+budget runs out. It does not chase a fragile optimum with frequent small resizes.
+
+Its read-side cost combines two components: a one-step eviction ghost estimates
+the cost of displacing useful read-cache pages, and a global host-capacity
+shortfall term (`fail_rate × p_fail`) accounts for failed read admission even
+when no ghost hit occurs. Write-saving marginals use measured staging
+dwell-to-decision and rejection slack. Normal resizing uses:
+
+1. One controller period of cold-start observation before marginal decisions.
+2. A minimum net gain to reject small absolute differences.
+3. A 20% relative hysteresis deadband to reject near ties.
+4. First and same-direction steps without extra confirmation; reversals require
+   two consecutive qualifying periods with no pending resize.
+
+Normal expansion is capped at 100 GB per node: 50 GB per rank in two-GPU native
+runs and 100 GB aggregate in HiSim. At least 25% of host KV memory is reserved
+for the read cache. Larger initial staging pools are allowed if they preserve
+that reserve; they cannot expand and may shrink under read pressure.
+
+The controller is in `hohlraum/core/unified_capacity_controller.py`.
+`hohlraum/core/read_pressure.py` measures exposed SSD read wait;
+`hohlraum/core/parallel_file_io.py` provides optional external asynchronous
+write bounce buffers and cross-process exclusive read/write phase gating.
+Both options are off by default. Native runs can enable either or both with
+`SGLANG_HICACHE_FILE_EXCLUSIVE_RW=1` and
+`SGLANG_HICACHE_FILE_WRITE_BOUNCE_GB` set above zero (decimal GB per rank). These hooks require
+no modifications to `third_party/`. `hohlraum/experiments/calibrate_ssd.py`
+measures the local SSD's concurrent read/write profile, and
+`hohlraum/core/virtual_io_runtime.py` models calibrated I/O service and overlap
+for HiSim.
+
+### Expected behavior on different SSDs
+
+Staging capacity and its benefit depend on effective SSD
+read bandwidth under concurrent writes and on whether reads overlap with GPU
+compute. On slower SSDs or devices with strong read/write
+interference, exposed SSD read wait is large. Host DRAM is then more valuable
+as read cache: the controller tends to keep staging small, and staging provides
+smaller gains.
+
+On faster SSDs with little read/write interference, reads can overlap with GPU
+compute. The optional exclusive read/write mode and write bounce buffer can
+also reduce interference. Lower exposed read wait favors larger staging pools,
+up to the 100 GB expansion cap, and larger gains. These are expected trends;
+workload reuse and write-budget pressure also affect the result.
+Use `python3 -m hohlraum.experiments.calibrate_ssd --help` to measure the local
+SSD's concurrent read/write profile before interpreting performance numbers.
 
 ## Verify with HiSim
 
