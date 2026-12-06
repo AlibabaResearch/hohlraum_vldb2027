@@ -8,11 +8,12 @@ build/
 *.egg-info/
 runs/
 private/
+scratch/
 *.local.json
 hohlraum/experiments/preprocessing/data/*
 /data/*
 !/data/bundles/
 /data/bundles/*
-!/data/bundles/hohlraum-serving-data.tar.gz
+!/data/bundles/hohlraum-serving-*.tar.gz
 /results/
 /ssd-cache/
