@@ -25,8 +25,8 @@ and load preset.
   --datasets playing --seeds 94266 --loads medium
 ```
 
-The runner checks and extracts the serving bundle from `data/bundles/`. It
-contains processed requests, dependencies, arrival plans, and scoring priors.
+The runner checks and extracts the serving bundles from `data/bundles/`. They
+contain processed requests, dependencies, arrival plans, and scoring priors.
 Use `--data` to select another prepared input directory. The three supplied
 seeds select reference workloads. The concurrency values below are starting
 points for the low, medium, and high load presets. Use `--concurrency` to set
@@ -81,35 +81,40 @@ latency is at most 10 seconds, divided by the measurement duration. It excludes
 external client queue wait. In native runs, this latency runs from client
 admission to response completion. This scope measures single-node serving
 capacity and KV-storage behavior under the cluster-scaled workload. End-to-end
-TTFT includes external client queue wait and is retained strictly for diagnosis
-of queueing and backpressure. Results and resolved
-settings are saved under `results/`; `summary.csv` reports input throughput,
-10-second goodput, and diagnostic P90 end-to-end TTFT. Native SSD write counters
-are in each run's `client/server-final.json`.
+TTFT includes external client queue wait and is kept for inspecting queueing
+and backpressure. Results and resolved settings are saved under `results/`;
+`summary.csv` reports input throughput, 10-second goodput, and diagnostic P90
+end-to-end TTFT. Native SSD write counters are in each run's
+`client/server-final.json`.
 
 ## Dynamic capacity control and storage I/O
 
-The unified controller aims to keep capacity stable and correct poor initial
-settings, including very large or very small staging pools. It shrinks staging
-under host-memory pressure and releases all staging capacity when the write
-budget runs out. It does not chase a fragile optimum with frequent small resizes.
+The unified controller (`--capacity-controller throughput`, default) is an
+iterative upgrade to the dynamic capacity algorithm. It does not affect the
+paper's content, claims, or conclusions. The paper's original tiered controller
+remains available via `--capacity-controller tiered`. The unified controller is
+designed to keep staging capacity stable through controlled resizing across
+machines with different SSD read/write bandwidth and read/write interference.
+Its design is independent of the dataset and requires no per-dataset tuning.
+It adjusts very large or very small initial staging pools, shrinks staging under
+host-memory pressure, and releases all staging capacity when the write budget
+runs out.
 
 Its read-side cost combines two components: a one-step eviction ghost estimates
 the cost of displacing useful read-cache pages, and a global host-capacity
 shortfall term (`fail_rate × p_fail`) accounts for failed read admission even
 when no ghost hit occurs. Write-saving marginals use measured staging
-dwell-to-decision and rejection slack. Normal resizing uses:
+dwell-to-decision and rejection slack.
 
-1. One controller period of cold-start observation before marginal decisions.
-2. A minimum net gain to reject small absolute differences.
-3. A 20% relative hysteresis deadband to reject near ties.
-4. First and same-direction steps without extra confirmation; reversals require
-   two consecutive qualifying periods with no pending resize.
-
-Normal expansion is capped at 100 GB per node: 50 GB per rank in two-GPU native
-runs and 100 GB aggregate in HiSim. At least 25% of host KV memory is reserved
-for the read cache. Larger initial staging pools are allowed if they preserve
-that reserve; they cannot expand and may shrink under read pressure.
+Normal resizing begins with one controller period of cold-start observation
+before marginal decisions. A minimum net-gain floor rejects small absolute
+differences, and a 20% relative hysteresis deadband rejects near ties. First and
+same-direction steps are immediate; reversals require two consecutive qualifying
+periods with no pending resize. Normal expansion is capped at 100 GB per node:
+50 GB per rank in two-GPU native runs and 100 GB aggregate in HiSim. At least
+25% of host KV memory is reserved for the read cache. Larger initial staging
+pools are allowed if they preserve that reserve; they cannot expand and may
+shrink under read pressure.
 
 The controller is in `hohlraum/core/unified_capacity_controller.py`.
 `hohlraum/core/read_pressure.py` measures exposed SSD read wait;
@@ -125,18 +130,15 @@ for HiSim.
 
 ### Expected behavior on different SSDs
 
-Staging capacity and its benefit depend on effective SSD
-read bandwidth under concurrent writes and on whether reads overlap with GPU
-compute. On slower SSDs or devices with strong read/write
-interference, exposed SSD read wait is large. Host DRAM is then more valuable
-as read cache: the controller tends to keep staging small, and staging provides
-smaller gains.
-
-On faster SSDs with little read/write interference, reads can overlap with GPU
-compute. The optional exclusive read/write mode and write bounce buffer can
-also reduce interference. Lower exposed read wait favors larger staging pools,
-up to the 100 GB expansion cap, and larger gains. These are expected trends;
-workload reuse and write-budget pressure also affect the result.
+Staging capacity and its benefit depend on effective SSD read bandwidth under
+concurrent writes and on whether reads overlap with GPU compute. Low bandwidth
+or strong read/write interference increases exposed SSD read wait, making host
+DRAM more valuable as read cache. The controller then tends to keep staging
+small, with smaller gains. Higher bandwidth and little read/write interference
+can allow reads to overlap with GPU compute. The optional exclusive read/write
+mode and write bounce buffer can also reduce interference. Lower exposed read
+wait favors larger staging pools, up to the 100 GB expansion cap, and larger
+gains. Workload reuse and write-budget pressure also affect the result.
 Use `python3 -m hohlraum.experiments.calibrate_ssd --help` to measure the local
 SSD's concurrent read/write profile before interpreting performance numbers.
 
@@ -169,7 +171,7 @@ ablations, and capacity-sensitivity plots in PNG and PDF under `figures/`,
 following the evaluation procedures of Figures 8–10 in the paper. The replay
 measures logical SSD writes and prefix hit rates.
 
-The first run extracts the serving bundle and installs NumPy and Matplotlib
+The first run extracts the serving bundles and installs NumPy and Matplotlib
 if needed. Use `--jobs` to adjust CPU parallelism (default four) and `--output`
 to set the results directory. Use `--data` to point to an extracted copy of
 the bundled workloads, containing `processed/` and `runtime/priors/`.
@@ -187,8 +189,10 @@ from [Playing](https://huggingface.co/datasets/nacloos/machine-playing-paper) an
 [AgentX](https://inferencex.semianalysis.com/agentx).
 
 To rebuild Playing from its original logs with the bundled arrival plans and
-priors, first run the verification command to extract the bundle. Use a Python
-environment with the [preprocessing dependencies](hohlraum/experiments/preprocessing/requirements.txt)
+priors, first extract the serving bundles with `--policy-replay` or a serving
+run, or pass `--published-data` pointing to an already extracted data directory.
+Use a Python environment with the
+[preprocessing dependencies](hohlraum/experiments/preprocessing/requirements.txt)
 and a local copy of the Qwen3 tokenizer.
 
 ```bash

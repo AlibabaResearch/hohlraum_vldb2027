@@ -1,6 +1,31 @@
 """Experiment server entry; uses the unmodified SGLang launcher and scheduler."""
 from functools import wraps
+import importlib
 import os
+import sys
+
+
+def install_flash_attn_compat():
+    """Expose standalone FA3 under the bundled SGLang import path."""
+    try:
+        importlib.import_module('sgl_kernel.flash_attn')
+        return
+    except (ImportError, OSError):
+        pass
+    try:
+        fa3_mod = importlib.import_module('sgl_fa3')
+    except (ImportError, OSError):
+        return
+    sys.modules.setdefault('sgl_kernel.flash_attn', fa3_mod)
+    try:
+        sgl_kernel = importlib.import_module('sgl_kernel')
+    except (ImportError, OSError):
+        return
+    if not hasattr(sgl_kernel, 'flash_attn'):
+        sgl_kernel.flash_attn = fa3_mod
+
+
+install_flash_attn_compat()
 
 
 def install_native_attachment(cache_type, attach):
@@ -36,7 +61,6 @@ if os.environ.get('HOHLRAUM_NATIVE_FEEDBACK'):
     install(os.environ['HOHLRAUM_NATIVE_FEEDBACK'])
 
 if __name__ == '__main__':
-    import sys
     from sglang.launch_server import run_server, prepare_server_args, load_plugins, kill_process_tree
     if not os.environ.get('HOHLRAUM_NATIVE_FEEDBACK'):
         raise SystemExit('Set HOHLRAUM_NATIVE_FEEDBACK to a new local experiment directory')

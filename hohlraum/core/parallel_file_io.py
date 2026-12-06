@@ -15,9 +15,12 @@ from contextlib import nullcontext
 from pathlib import Path
 from functools import wraps
 import logging
+import ctypes
+import errno
 import fcntl
 import math
 import mmap
+import operator
 import os
 from queue import Empty
 import threading
@@ -36,40 +39,171 @@ _INSTALLED = False
 
 _yield_local = threading.local()
 _RAM_READ = object()  # Successful RAM reads must bypass disk metadata updates.
+_DIRECT_ALIGNMENT = 4096
+_DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024
+_direct_local = threading.local()
+# CDLL calls release the GIL. Cache signatures once, never load libc per page.
+_libc = ctypes.CDLL(None, use_errno=True)
+_pread = _libc.pread
+_pread.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64)
+_pread.restype = ctypes.c_ssize_t
+_memmove = _libc.memmove
+_memmove.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+_memmove.restype = ctypes.c_void_p
 
 
-class SharedExclusiveRWGate:
-    """Directory-wide admission gate. All mmap access is protected by flock.
+def _cpu_tensor_ptr(tensor, expected=None):
+    """Only expose storage when raw byte I/O preserves tensor semantics."""
+    if (getattr(getattr(tensor, 'device', None), 'type', None) != 'cpu'
+            or not tensor.is_contiguous()
+            or getattr(tensor, 'is_conj', lambda: False)()
+            or getattr(tensor, 'is_neg', lambda: False)()):
+        return 0
+    if expected is not None and tensor.numel() * tensor.element_size() != expected:
+        return 0
+    return tensor.data_ptr()
+
+
+def _copy_tensor(target, source):
+    """Use libc for ordinary CPU pages; retain custom/strided tensor support."""
+    size = source.numel() * source.element_size()
+    dst, src = _cpu_tensor_ptr(target, size), _cpu_tensor_ptr(source, size)
+    if dst and src and target.dtype == source.dtype:
+        _memmove(dst, src, size)
+    else:
+        target.copy_(source.reshape(target.shape))
+
+
+def _pool_page_views(host_pool, page_offset, spec):
+    """Return CPU slices in the flat-page order of known pool contracts.
+
+    Unknown pools keep their setter/getter semantics. Validate *all* layers
+    before touching any destination. Views retain their underlying storage.
+    """
+    try:
+        import torch
+
+        shape, dtype = spec
+        index = operator.index(page_offset)
+        layers = operator.index(host_pool.layer_num)
+        elements = math.prod(shape)
+        layout = host_pool.layout
+        if index < 0 or layers <= 0 or elements <= 0 or host_pool.dtype != dtype:
+            return None
+
+        buffer = getattr(host_pool, 'kv_buffer', None)
+        if hasattr(host_pool, 'slot_page_size'):
+            # DeepSeekV4PagedHostPool stores one byte item per layer/slot.
+            page_size = operator.index(host_pool.slot_page_size)
+            items = operator.index(host_pool.item_bytes)
+            if (page_size <= 0 or items <= 0 or index % page_size
+                    or elements != layers * items):
+                return None
+            slot = index // page_size
+            if layout in ('page_first', 'page_first_direct'):
+                if not isinstance(buffer, torch.Tensor) or slot >= buffer.shape[0]:
+                    return None
+                views = [buffer[slot]]
+            elif layout == 'layer_first':
+                if (not isinstance(buffer, (torch.Tensor, list, tuple))
+                        or len(buffer) != layers):
+                    return None
+                if any(not isinstance(buffer[i], torch.Tensor)
+                       or slot >= buffer[i].shape[0] for i in range(layers)):
+                    return None
+                views = [buffer[i][slot] for i in range(layers)]
+                if any(v.numel() != items for v in views):
+                    return None
+            else:
+                return None
+        else:
+            page_size = operator.index(host_pool.page_size)
+            if page_size <= 0:
+                return None
+            end = index + page_size
+            if buffer is not None:
+                # MHA: a single tensor holds K followed by V in flat pages.
+                heads = operator.index(host_pool.head_num)
+                dim = operator.index(host_pool.head_dim)
+                if (not isinstance(buffer, torch.Tensor) or heads <= 0 or dim <= 0
+                        or elements != 2 * layers * page_size * heads * dim):
+                    return None
+                if layout == 'layer_first':
+                    if (buffer.ndim != 5 or buffer.shape[:2] != (2, layers)
+                            or buffer.shape[3:] != (heads, dim) or end > buffer.shape[2]):
+                        return None
+                    views = [buffer[k, l, index:end]
+                             for k in range(2) for l in range(layers)]
+                elif layout == 'page_first':
+                    if (buffer.ndim != 5 or buffer.shape[0] != 2
+                            or buffer.shape[2:] != (layers, heads, dim)
+                            or end > buffer.shape[1]):
+                        return None
+                    views = [buffer[k, index:end] for k in range(2)]
+                elif layout in ('page_first_direct', 'page_head'):
+                    tail = ((layers, page_size, heads, dim) if layout == 'page_first_direct'
+                            else (heads, page_size, layers, dim))
+                    slot = index // page_size
+                    if (index % page_size or buffer.ndim != 6 or buffer.shape[0] != 2
+                            or buffer.shape[2:] != tail or slot + 1 > buffer.shape[1]):
+                        return None
+                    views = [buffer[k, slot:slot + 1] for k in range(2)]
+                elif layout == 'page_unified':
+                    slot = index // page_size
+                    if index % page_size or slot + 1 > buffer.shape[0]:
+                        return None
+                    views = [buffer[slot:slot + 1]]
+                else:
+                    return None
+            else:
+                # MLA: only the latent K tensor participates in this contract.
+                buffer = host_pool.k_buffer
+                if not isinstance(buffer, torch.Tensor):
+                    return None
+                if layout == 'layer_first':
+                    if buffer.ndim < 2 or buffer.shape[0] != layers or end > buffer.shape[1]:
+                        return None
+                    views = [buffer[l, index:end] for l in range(layers)]
+                elif layout == 'page_first':
+                    if buffer.ndim < 2 or buffer.shape[1] != layers or end > buffer.shape[0]:
+                        return None
+                    views = [buffer[index:end]]
+                elif layout == 'page_first_direct':
+                    slot = index // page_size
+                    if (index % page_size or buffer.ndim < 3 or buffer.shape[1:3] != (layers, page_size)
+                            or slot + 1 > buffer.shape[0]):
+                        return None
+                    views = [buffer[slot:slot + 1]]
+                else:
+                    return None
+        if (sum(v.numel() for v in views) == elements
+                and all(isinstance(v, torch.Tensor) and v.dtype == dtype
+                        and _cpu_tensor_ptr(v) for v in views)):
+            return views
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+class _SharedRWGate:
+    """Directory-wide gate memory. All mmap access is protected by flock.
 
     The header and sixteen 64-byte slots require 1088 bytes (not 1024).
     A local lock is also required: flock on one fd does not serialize threads.
     """
 
-    READ, WRITE, NONE = 0, 1, -1
-    HEADER = struct.Struct('<Qiiqqqq16x')
-    SLOT = struct.Struct('<5i3qi16x')
-    MAGIC = 0x484F484C52574731
     SIZE = 64 + 16 * 64
 
-    def __init__(self, file_path, tp_rank=0, *, exclusive_read_quantum_s=3.0,
-                 exclusive_write_quantum_s=1.0, exclusive_write_trigger_frac=0.50,
-                 write_max_pending_age_s=5.0):
+    def __init__(self, file_path, tp_rank, name, initial_header):
         self._lock = threading.RLock()
         self._closed = False
         self._slot_index = tp_rank % 16
-        self._waiting_writes = 0
-        self._waiting_write_times = []
-        self._bounce_oldest_ns = 0
-        self._read_quantum_ns = int(exclusive_read_quantum_s * 1e9)
-        self._write_quantum_ns = int(exclusive_write_quantum_s * 1e9)
-        self._trigger_frac = exclusive_write_trigger_frac
-        self._max_age_ns = int(write_max_pending_age_s * 1e9)
         os.makedirs(file_path, exist_ok=True)
-        self._lock_fd = os.open(os.path.join(file_path, '.hohlraum_rw_gate.lock'),
+        self._lock_fd = os.open(os.path.join(file_path, name + '.lock'),
                                 os.O_CREAT | os.O_RDWR, 0o600)
-        self._shm_fd = os.open(os.path.join(file_path, '.hohlraum_rw_gate.shm'),
-                               os.O_CREAT | os.O_RDWR, 0o600)
         try:
+            self._shm_fd = os.open(os.path.join(file_path, name + '.shm'),
+                                   os.O_CREAT | os.O_RDWR, 0o600)
             with self._lock:
                 fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
                 try:
@@ -78,8 +212,7 @@ class SharedExclusiveRWGate:
                     self._mmap = mmap.mmap(self._shm_fd, self.SIZE)
                     if self.HEADER.unpack_from(self._mmap)[0] != self.MAGIC:
                         self._mmap[:] = bytes(self.SIZE)
-                        self.HEADER.pack_into(self._mmap, 0, self.MAGIC, self.READ,
-                                              self.NONE, time.monotonic_ns(), 0, 0, 0)
+                        self.HEADER.pack_into(self._mmap, 0, self.MAGIC, *initial_header)
                     self._live_slots_locked()
                     slot = self._own_slot()
                     if slot[0]:
@@ -91,7 +224,8 @@ class SharedExclusiveRWGate:
         except BaseException:
             if hasattr(self, '_mmap'):
                 self._mmap.close()
-            os.close(self._shm_fd)
+            if hasattr(self, '_shm_fd'):
+                os.close(self._shm_fd)
             os.close(self._lock_fd)
             raise
 
@@ -127,6 +261,28 @@ class SharedExclusiveRWGate:
                     pass  # A live process owned by another user.
                 slots.append(slot)
         return slots
+
+
+class SharedExclusiveRWGate(_SharedRWGate):
+    """Original exclusive read/write admission policy."""
+
+    READ, WRITE, NONE = 0, 1, -1
+    HEADER = struct.Struct('<Qiiqqqq16x')
+    SLOT = struct.Struct('<5i3qi16x')
+    MAGIC = 0x484F484C52574731
+
+    def __init__(self, file_path, tp_rank=0, *, exclusive_read_quantum_s=3.0,
+                 exclusive_write_quantum_s=1.0, exclusive_write_trigger_frac=0.50,
+                 write_max_pending_age_s=5.0):
+        self._waiting_writes = 0
+        self._waiting_write_times = []
+        self._bounce_oldest_ns = 0
+        self._read_quantum_ns = int(exclusive_read_quantum_s * 1e9)
+        self._write_quantum_ns = int(exclusive_write_quantum_s * 1e9)
+        self._trigger_frac = exclusive_write_trigger_frac
+        self._max_age_ns = int(write_max_pending_age_s * 1e9)
+        super().__init__(file_path, tp_rank, '.hohlraum_rw_gate',
+                         (self.READ, self.NONE, time.monotonic_ns(), 0, 0, 0))
 
     def _update_phase_locked(self, now_ns):
         slots = self._live_slots_locked()
@@ -236,7 +392,8 @@ class SharedExclusiveRWGate:
         with self._locked():
             h, ar, aw = self._update_phase_locked(time.monotonic_ns())
             return dict(phase=h[1], switches=h[4], read_ops=h[5], write_ops=h[6],
-                        active_reads=ar, active_writes=aw)
+                        active_reads=ar, active_writes=aw,
+                        host_low_free=sum(s[8] for s in self._live_slots_locked()))
 
     def close(self):
         with self._lock:
@@ -254,30 +411,301 @@ class SharedExclusiveRWGate:
             os.close(self._lock_fd)
 
 
-def _write_bytes_to_file(tmp_path, raw_bytes, *, fsync=False):
-    with open(tmp_path, 'wb', buffering=0) as stream:
-        view = memoryview(raw_bytes).cast('B')
-        total = 0
-        while total < len(view):
+class PreemptiveRWGate(_SharedRWGate):
+    """Read priority below high water; uninterrupted draining under pressure.
+
+    Reads only register activity: they never wait for a writer. Writers consult
+    the shared state once per page, and only take chunk locks while preemptible.
+    """
+
+    HEADER = struct.Struct('<Qi4x4q16x')
+    SLOT = struct.Struct('<3i4x2q2i24x')
+    MAGIC = 0x484F484C50525731
+
+    def __init__(self, file_path, tp_rank=0, *, high_water=.75, low_water=.50):
+        if not 0 <= low_water < high_water <= 1:
+            raise ValueError('preempt watermarks must satisfy 0 <= low < high <= 1')
+        self.high_water, self.low_water = high_water, low_water
+        super().__init__(file_path, tp_rank, '.hohlraum_preempt_rw_gate', (0, 0, 0, 0, 0))
+
+    def _update_draining_locked(self):
+        slots = self._live_slots_locked()
+        total_used = sum(s[3] for s in slots)
+        total_cap = sum(s[4] for s in slots)
+        fill = total_used / total_cap if total_cap > 0 else 1.0
+        any_waiters = sum(s[5] for s in slots) > 0
+        any_low = any(s[6] for s in slots)
+        h = list(self.HEADER.unpack_from(self._mmap))
+        draining = h[1]
+        if fill >= self.high_water or any_waiters or any_low:
+            draining = 1
+        elif draining == 1 and fill <= self.low_water and not any_waiters and not any_low:
+            draining = 0
+        if draining != h[1]:
+            h[1] = draining
+            h[2] += 1
+        self.HEADER.pack_into(self._mmap, 0, *h)
+        return h, slots
+
+    def update_write_state(self, queued_writes, bounce_used_bytes, bounce_cap_bytes,
+                           oldest_write_ns, host_low_free=False, *, bounce_waiters=0):
+        with self._locked():
+            slot = self._own_slot()
+            slot[3:] = [bounce_used_bytes, bounce_cap_bytes, bounce_waiters, int(host_low_free)]
+            self._save_slot(slot)
+            self._update_draining_locked()
+
+    @contextmanager
+    def _phase(self, write):
+        active_index, ops_index = (2, 4) if write else (1, 3)
+        with self._locked():
+            slot = self._own_slot()
+            slot[active_index] += 1
+            self._save_slot(slot)
+            h = list(self.HEADER.unpack_from(self._mmap))
+            h[ops_index] += 1
+            self.HEADER.pack_into(self._mmap, 0, *h)
+        try:
+            yield
+        finally:
+            with self._locked():
+                slot = self._own_slot()
+                slot[active_index] -= 1
+                self._save_slot(slot)
+
+    def read_phase(self):
+        return self._phase(False)
+
+    def write_phase(self):
+        return self._phase(True)
+
+    def is_draining(self):
+        with self._locked():
+            h, _ = self._update_draining_locked()
+            return bool(h[1])
+
+    def should_write_full_page(self):
+        return self.is_draining()
+
+    def wait_before_chunk(self):
+        """Return True when the rest of this page should drain without locks."""
+        while True:
+            with self._locked():
+                h, slots = self._update_draining_locked()
+                if h[1] or sum(s[1] for s in slots) == 0:
+                    return bool(h[1])
+                h[5] += 1
+                self.HEADER.pack_into(self._mmap, 0, *h)
+            time.sleep(.001)
+
+    def stats(self):
+        with self._locked():
+            h, slots = self._update_draining_locked()
+            return dict(draining=h[1], switches=h[2], read_ops=h[3], write_ops=h[4],
+                        yield_events=h[5], active_reads=sum(s[1] for s in slots),
+                        active_writes=sum(s[2] for s in slots),
+                        bounce_waiters=sum(s[5] for s in slots))
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            with self._locked():
+                slot = self._own_slot()
+                if any(slot[1:3]) or slot[5]:
+                    raise RuntimeError('Cannot close an active RW gate')
+                self._save_slot([0] * 7)
+                self._update_draining_locked()
+            self._closed = True
+            self._mmap.close()
+            os.close(self._shm_fd)
+            os.close(self._lock_fd)
+
+
+def _aligned_scratch(size):
+    """One reusable, page-aligned anonymous mapping per I/O thread."""
+    size = max(_DIRECT_ALIGNMENT, (size + _DIRECT_ALIGNMENT - 1) // _DIRECT_ALIGNMENT * _DIRECT_ALIGNMENT)
+    buf = getattr(_direct_local, 'buffer', None)
+    if buf is None or len(buf) < size:
+        replacement = mmap.mmap(-1, size)
+        if buf is not None:
+            try:
+                buf.close()
+            except BaseException:
+                replacement.close()
+                raise
+        buf = _direct_local.buffer = replacement
+    return buf
+
+
+def _direct_unsupported(exc):
+    return exc.errno in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP)
+
+
+def _open_direct(path, flags):
+    while True:
+        try:
+            return os.open(path, flags, 0o644)
+        except InterruptedError:
+            continue
+        except OSError as exc:
+            if not _direct_unsupported(exc):
+                raise
+            return None
+
+
+def _read_direct_into_tensor(tensor_path, target, expected, torch, *, gate=None):
+    """Return False to retry buffered; aligned CPU tensors avoid the copy."""
+    direct_flag = getattr(os, 'O_DIRECT', 0)
+    ptr = _cpu_tensor_ptr(target, expected)
+    if not direct_flag or expected <= 0 or expected % _DIRECT_ALIGNMENT or not ptr:
+        return False
+    if os.stat(tensor_path).st_size != expected:
+        return False
+    fd = _open_direct(tensor_path, os.O_RDONLY | direct_flag)
+    if fd is None:
+        return False
+    try:
+        read_ptr = ptr
+        if ptr % _DIRECT_ALIGNMENT:
+            buf = _aligned_scratch(expected)
+            read_ptr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+        with gate.read_phase() if gate is not None else nullcontext():
+            total = 0
+            while total < expected:
+                n = _pread(fd, read_ptr + total, expected - total, total)
+                if n < 0:
+                    err = ctypes.get_errno()
+                    if err == errno.EINTR:
+                        continue
+                    raise OSError(err, os.strerror(err))
+                if not n:
+                    raise IOError(f'Short direct read: {total}/{expected}')
+                total += n
+                if total < expected and total % _DIRECT_ALIGNMENT:
+                    return False  # Retry from offset zero with buffered I/O.
+        if read_ptr != ptr:
+            _memmove(ptr, read_ptr, expected)
+        return True
+    except OSError as exc:
+        if not _direct_unsupported(exc):
+            raise
+        return False
+    finally:
+        os.close(fd)
+
+
+def _write_all(fd, view, *, aligned=False):
+    total = 0
+    while total < len(view):
+        try:
+            written = os.write(fd, view[total:])
+        except InterruptedError:
+            continue
+        if not written:
+            raise IOError('Short write')
+        total += written
+        if aligned and total < len(view) and total % _DIRECT_ALIGNMENT:
+            raise OSError(errno.EINVAL, 'Unaligned short direct write')
+
+
+def _write_chunks(fd, view, chunk_bytes, before_chunk, *, aligned=False):
+    total = 0
+    while total < len(view):
+        if before_chunk is not None and before_chunk():
+            before_chunk = None  # Draining is sticky until this page completes.
+        size = min(chunk_bytes if before_chunk is not None else len(view),
+                   len(view) - total)
+        if aligned:
+            buf = _aligned_scratch(size)
+            with memoryview(buf)[:size] as scratch:
+                scratch[:] = view[total:total + size]
+                _write_all(fd, scratch, aligned=True)
+        else:
+            _write_all(fd, view[total:total + size])
+        total += size
+
+
+def _preempt_write_options(gate, chunk_bytes):
+    if isinstance(gate, PreemptiveRWGate):
+        return dict(chunk_bytes=chunk_bytes, before_chunk=(
+            None if gate.should_write_full_page() else gate.wait_before_chunk))
+    return dict(chunk_bytes=chunk_bytes)
+
+
+def _write_bytes_to_file(tmp_path, raw_bytes, *, fsync=False, direct_io=False,
+                         chunk_bytes=_DEFAULT_CHUNK_BYTES, before_chunk=None):
+    """Write a page, returning whether direct I/O completed successfully."""
+    # Keep a draining decision across a direct-to-buffered retry of this page.
+    callback = before_chunk
+    if callback is not None:
+        def before_chunk():
+            nonlocal callback
+            if callback is None:
+                return True
+            if callback():
+                callback = None
+                return True
+            return False
+
+    chunk_bytes = max(_DIRECT_ALIGNMENT, int(chunk_bytes) // _DIRECT_ALIGNMENT * _DIRECT_ALIGNMENT)
+    direct_flag = getattr(os, 'O_DIRECT', 0)
+    with memoryview(raw_bytes).cast('B') as view:
+        if direct_io and direct_flag and len(view) > 0 and len(view) % _DIRECT_ALIGNMENT == 0:
+            fd = _open_direct(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | direct_flag)
+            if fd is not None:
+                try:
+                    try:
+                        _write_chunks(fd, view, chunk_bytes, before_chunk, aligned=True)
+                    except OSError as exc:
+                        if not _direct_unsupported(exc):
+                            raise
+                    else:
+                        if fsync:
+                            (os.fdatasync if hasattr(os, 'fdatasync') else os.fsync)(fd)
+                        return True
+                finally:
+                    os.close(fd)
+        # Reopen with truncation after a failed direct write, including partial I/O.
+        with open(tmp_path, 'wb', buffering=0) as stream:
+            if direct_io or before_chunk is not None:
+                _write_chunks(stream.fileno(), view, chunk_bytes, before_chunk)
+            else:
+                # Preserve the original buffered path when the new modes are off.
+                _write_buffered(stream, view)
+            if fsync:
+                (os.fdatasync if hasattr(os, 'fdatasync') else os.fsync)(stream.fileno())
+            if fsync or direct_io:
+                if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
+                    os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    return False
+
+
+def _write_buffered(stream, view):
+    total = 0
+    while total < len(view):
+        try:
             written = stream.write(view[total:])
-            if not written:
-                raise IOError('Short write')
-            total += written
-        if fsync:
-            (os.fdatasync if hasattr(os, 'fdatasync') else os.fsync)(stream.fileno())
-            if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
-                os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        except InterruptedError:
+            continue
+        if not written:
+            raise IOError('Short write')
+        total += written
 
 
 class AsyncWriteBounceBuffer:
     """Bounded FIFO RAM ownership through disk replacement and metadata commit."""
 
     def __init__(self, cap_bytes, tp_rank=0, *, gate=None, write_fsync=False,
-                 host_low_free=lambda: False):
+                 host_low_free=lambda: False, direct_io=False,
+                 chunk_bytes=_DEFAULT_CHUNK_BYTES, on_io_complete=None):
         self.cap_bytes = int(cap_bytes)
         if self.cap_bytes <= 0:
             raise ValueError('Bounce capacity must be positive')
         self._gate, self._write_fsync = gate, write_fsync
+        self._direct_io, self._chunk_bytes = direct_io, chunk_bytes
+        self._on_io_complete = on_io_complete
+        self._bounce_waiters = 0
         self._host_low_free = host_low_free
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -299,7 +727,9 @@ class AsyncWriteBounceBuffer:
             oldest = self._active[5] if self._active else (self._queue[0][5] if self._queue else 0)
             self._gate.update_write_state(len(self._queue) + int(self._active is not None),
                                           self.used_bytes, self.cap_bytes, oldest,
-                                          self._host_low_free())
+                                          self._host_low_free(),
+                                          **({'bounce_waiters': self._bounce_waiters}
+                                             if isinstance(self._gate, PreemptiveRWGate) else {}))
 
     def submit(self, suffixed, tensor_path, raw_bytes, on_commit, on_abort):
         raw_bytes = bytes(raw_bytes)
@@ -315,8 +745,17 @@ class AsyncWriteBounceBuffer:
                 if not self._clearing and self.used_bytes + len(raw_bytes) <= self.cap_bytes:
                     break
                 self.full_events += 1
-                self._publish_locked()
-                self._cond.wait(.02)
+                waiting_for_space = (isinstance(self._gate, PreemptiveRWGate)
+                                     and self.used_bytes + len(raw_bytes) > self.cap_bytes)
+                if waiting_for_space:
+                    self._bounce_waiters += 1
+                try:
+                    self._publish_locked()
+                    self._cond.wait(.02)
+                finally:
+                    if waiting_for_space:
+                        self._bounce_waiters -= 1
+                        self._publish_locked()
             self._queue.append((suffixed, tensor_path, raw_bytes, on_commit, on_abort,
                                 time.monotonic_ns()))
             self._inflight[suffixed] = raw_bytes
@@ -369,7 +808,11 @@ class AsyncWriteBounceBuffer:
                 try:
                     tmp = os.path.join(os.path.dirname(path), f'.{uuid.uuid4().hex}.tmp')
                     with self._gate.write_phase() if self._gate else nullcontext():
-                        _write_bytes_to_file(tmp, raw, fsync=self._write_fsync)
+                        direct = _write_bytes_to_file(
+                            tmp, raw, fsync=self._write_fsync, direct_io=self._direct_io,
+                            **_preempt_write_options(self._gate, self._chunk_bytes))
+                        if self._direct_io and self._on_io_complete is not None:
+                            self._on_io_complete('write', direct)
                         os.replace(tmp, path)
                         commit()
                 except BaseException as exc:
@@ -569,11 +1012,31 @@ def _install_hicache_file_hooks() -> None:
     orig_exists = HiCacheFile.exists
     orig_collect = HiCacheFile._collect_existing_component_keys
     orig_clear = HiCacheFile.clear
+    orig_batch_set_v2 = getattr(HiCacheFile, 'batch_set_v2', None)
 
     @wraps(orig_init)
     def __init__(self, storage_config):
-        orig_init(self, storage_config)
         extra = storage_config.extra_config or {}
+        exclusive = _file_option(extra, 'exclusive_rw', 'SGLANG_HICACHE_FILE_EXCLUSIVE_RW', False)
+        preempt = _file_option(extra, 'preempt_rw', 'SGLANG_HICACHE_FILE_PREEMPT_RW', False)
+        if exclusive and preempt:
+            raise ValueError('exclusive_rw and preempt_rw are mutually exclusive')
+        self._direct_io = _file_option(extra, 'direct_io', 'SGLANG_HICACHE_FILE_DIRECT_IO', False)
+        chunk_mb = max(.25, _file_option(extra, 'preempt_chunk_mb',
+                                         'SGLANG_HICACHE_FILE_PREEMPT_CHUNK_MB', 4.0))
+        self._preempt_chunk_bytes = int(chunk_mb * 1024 * 1024) // _DIRECT_ALIGNMENT * _DIRECT_ALIGNMENT
+        high_water = _file_option(extra, 'preempt_high_water',
+                                   'SGLANG_HICACHE_FILE_PREEMPT_HIGH_WATER', .75)
+        low_water = _file_option(extra, 'preempt_low_water',
+                                  'SGLANG_HICACHE_FILE_PREEMPT_LOW_WATER', .50)
+        if preempt and not 0 <= low_water < high_water <= 1:
+            raise ValueError('preempt watermarks must satisfy 0 <= low < high <= 1')
+        orig_init(self, storage_config)
+        self._direct_stats_lock = threading.Lock()
+        self._direct_read_ops = self._direct_read_fallbacks = 0
+        self._direct_read_zero_copy_ops = self._direct_read_copy_ops = 0
+        self._direct_write_ops = self._direct_write_fallbacks = 0
+        self._pool_fast_copy_reads = self._pool_fallback_reads = 0
         tp_rank = storage_config.tp_rank
         tp_size = storage_config.tp_size
         is_mla_model = storage_config.is_mla_model
@@ -673,14 +1136,13 @@ def _install_hicache_file_hooks() -> None:
         self._active_work = 0
         self._operation_local = threading.local()
         self._closing = self._closed = self._clearing = False
-        exclusive = _file_option(extra, 'exclusive_rw', 'SGLANG_HICACHE_FILE_EXCLUSIVE_RW', False)
         bounce_gb = _file_option(extra, 'write_bounce_buffer_gb',
                                  'SGLANG_HICACHE_FILE_WRITE_BOUNCE_GB', 0.0)
         self._write_fsync = _file_option(extra, 'write_fsync',
-                                         'SGLANG_HICACHE_FILE_WRITE_FSYNC', exclusive)
+                                         'SGLANG_HICACHE_FILE_WRITE_FSYNC', exclusive and not self._direct_io)
         self._rw_gate = None
         self._bounce_buffer = None
-        if exclusive or bounce_gb > 0:
+        if exclusive or preempt or bounce_gb > 0:
             self._submission_lock = threading.RLock()
         if exclusive:
             options = {name: _file_option(extra, name, 'SGLANG_HICACHE_FILE_' + name.upper(), default)
@@ -690,14 +1152,24 @@ def _install_hicache_file_hooks() -> None:
                            ('exclusive_write_trigger_frac', .50),
                            ('write_max_pending_age_s', 5.0))}
             self._rw_gate = SharedExclusiveRWGate(self.file_path, tp_rank, **options)
+        elif preempt:
+            self._rw_gate = PreemptiveRWGate(self.file_path, tp_rank,
+                                             high_water=high_water, low_water=low_water)
         if bounce_gb > 0:
             self._bounce_buffer = AsyncWriteBounceBuffer(
                 max(1, int(bounce_gb * 1e9)), tp_rank, gate=self._rw_gate,
-                write_fsync=self._write_fsync,
-                host_low_free=lambda: not self._host_free_above_low_water())
-        if exclusive or bounce_gb > 0:
-            logger.info('HiCacheFile tp%d exclusive_rw=%s write_bounce_buffer_gb=%g write_fsync=%s',
-                        tp_rank, exclusive, bounce_gb, self._write_fsync)
+                write_fsync=self._write_fsync, direct_io=self._direct_io,
+                chunk_bytes=self._preempt_chunk_bytes,
+                on_io_complete=self._record_direct_io,
+                # A warm host LRU stays full; copied pages are freed before SSD I/O.
+                # Bounce occupancy/waiters provide the backpressure signal.
+                host_low_free=lambda: False)
+        if exclusive or preempt or self._direct_io or bounce_gb > 0:
+            logger.info('HiCacheFile tp%d exclusive_rw=%s direct_io=%s preempt_rw=%s '
+                        'preempt_chunk_bytes=%d preempt_high_water=%g preempt_low_water=%g '
+                        'write_bounce_buffer_gb=%g write_fsync=%s', tp_rank, exclusive,
+                        self._direct_io, preempt, self._preempt_chunk_bytes, high_water,
+                        low_water, bounce_gb, self._write_fsync)
 
     @contextmanager
     def _work_guard(self):
@@ -747,6 +1219,8 @@ def _install_hicache_file_hooks() -> None:
             return True
 
     def _yield_write_if_reading(self, host_pool=None, stop_event=None) -> None:
+        if isinstance(getattr(self, '_rw_gate', None), PreemptiveRWGate):
+            return
         if getattr(_yield_local, 'yielded', False):
             return
         if hasattr(_yield_local, 'yielded'):
@@ -765,6 +1239,41 @@ def _install_hicache_file_hooks() -> None:
                 if remaining <= 0.0:
                     return
                 self._io_cond.wait(timeout=min(0.02, remaining))
+
+    def _record_direct_io(self, direction, direct, *, zero_copy=False):
+        name = f'_direct_{direction}_{"ops" if direct else "fallbacks"}'
+        with self._direct_stats_lock:
+            setattr(self, name, getattr(self, name) + 1)
+            if direction == 'read' and direct:
+                copy_name = '_direct_read_zero_copy_ops' if zero_copy else '_direct_read_copy_ops'
+                setattr(self, copy_name, getattr(self, copy_name) + 1)
+
+    def _write_disk_bytes(self, tmp_path, raw, **options):
+        direct = _write_bytes_to_file(tmp_path, raw, direct_io=self._direct_io, **options)
+        if self._direct_io:
+            self._record_direct_io('write', direct)
+
+    def io_stats(self):
+        """Snapshot disk outcomes, shared admission, and bounce ownership counters."""
+        if hasattr(self, '_final_io_stats'):
+            return self._final_io_stats
+        with self._direct_stats_lock:
+            stats = {name: getattr(self, '_' + name) for name in (
+                'direct_read_ops', 'direct_read_fallbacks',
+                'direct_read_zero_copy_ops', 'direct_read_copy_ops',
+                'direct_write_ops', 'direct_write_fallbacks',
+                'pool_fast_copy_reads', 'pool_fallback_reads')}
+        gate = getattr(self, '_rw_gate', None)
+        stats['gate'] = gate.stats() if gate is not None else {}
+        bounce = getattr(self, '_bounce_buffer', None)
+        stats['bounce'] = {}
+        if bounce is not None:
+            with bounce._lock:
+                stats['bounce'] = {name: getattr(bounce, name) for name in (
+                    'used_bytes', 'cap_bytes', 'peak_bytes', 'full_events',
+                    'copied_pages', 'ram_read_hits')}
+                stats['bounce']['bounce_waiters'] = bounce._bounce_waiters
+        return stats
 
     def close(self) -> None:
         with self._io_cond:
@@ -788,8 +1297,12 @@ def _install_hicache_file_hooks() -> None:
         finally:
             try:
                 gate = getattr(self, '_rw_gate', None)
-                if gate is not None:
-                    gate.close()
+                try:
+                    self._final_io_stats = self.io_stats()
+                    logger.info('HiCacheFile I/O stats: %s', self._final_io_stats)
+                finally:
+                    if gate is not None:
+                        gate.close()
             finally:
                 with self._io_cond:
                     self._closed = True
@@ -830,7 +1343,19 @@ def _install_hicache_file_hooks() -> None:
         buf = cache.get(spec)
         if buf is None:
             shape, dtype = spec
-            buf = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=False)
+            # Older torch dtypes do not expose itemsize. Query a tiny tensor,
+            # rather than silently using the ordinary (unaligned) allocator.
+            probe = torch.empty((1,), dtype=dtype, device='cpu', pin_memory=False)
+            if hasattr(probe, 'data_ptr'):
+                nbytes = math.prod(shape) * probe.element_size()
+                storage = torch.empty(nbytes + _DIRECT_ALIGNMENT, dtype=torch.uint8,
+                                      device='cpu', pin_memory=False)
+                offset = -storage.data_ptr() % _DIRECT_ALIGNMENT
+                # dtype views and slices retain the original untyped storage.
+                buf = storage[offset:offset + nbytes].view(dtype).reshape(shape)
+            else:
+                # Non-tensor emulators retain their existing allocator.
+                buf = torch.empty(shape, dtype=dtype, device='cpu', pin_memory=False)
             cache[spec] = buf
         return buf
 
@@ -844,29 +1369,45 @@ def _install_hicache_file_hooks() -> None:
             if raw is not None:
                 if len(raw) != expected:
                     raise IOError(f'Invalid RAM page size for {suffixed}: {len(raw)}/{expected}')
-                source = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
-                target_location.copy_(source.view(target_location.dtype).reshape(target_location.shape))
+                ptr = _cpu_tensor_ptr(target_location, expected)
+                if ptr:
+                    _memmove(ptr, raw, expected)
+                elif expected:
+                    source = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+                    _copy_tensor(target_location, source.view(target_location.dtype).reshape(target_location.shape))
                 return _RAM_READ
         try:
-            gate = getattr(self, '_rw_gate', None)
-            with gate.read_phase() if gate is not None else nullcontext():
-                return self._read_disk_into_tensor(suffixed, tensor_path, target_location, expected)
+            return self._read_disk_into_tensor(suffixed, tensor_path, target_location, expected)
         except FileNotFoundError:
             return False
 
     def _read_disk_into_tensor(self, suffixed, tensor_path, target_location, expected):
+        gate = getattr(self, '_rw_gate', None)
+        if getattr(self, '_direct_io', False) and _read_direct_into_tensor(
+                tensor_path, target_location, expected, torch, gate=gate):
+            self._record_direct_io('read', True, zero_copy=(target_location.data_ptr() % _DIRECT_ALIGNMENT == 0))
+            return True
+        # Open before admission: cache misses must never queue on a read gate.
         with open(tensor_path, "rb", buffering=0) as f:
-            mv = memoryview(
-                target_location.view(torch.uint8).contiguous().numpy()
-            ).cast("B")
-            total = 0
-            while total < expected:
-                n = f.readinto(mv[total:])
-                if not n:
-                    raise IOError(
-                        f"Short read for {suffixed}: got {total}/{expected}"
-                    )
-                total += n
+            if os.fstat(f.fileno()).st_size != expected:
+                raise IOError(f'Invalid disk page size for {suffixed}: expected {expected}')
+            destination = target_location
+            if not getattr(target_location, 'is_contiguous', lambda: True)():
+                destination = self._get_thread_scratch((target_location.shape, target_location.dtype))
+            with memoryview(destination.view(torch.uint8).numpy()).cast('B') as mv:
+                with gate.read_phase() if gate is not None else nullcontext():
+                    total = 0
+                    while total < expected:
+                        n = f.readinto(mv[total:])
+                        if not n:
+                            raise IOError(
+                                f"Short read for {suffixed}: got {total}/{expected}"
+                            )
+                        total += n
+            if destination is not target_location:
+                _copy_tensor(target_location, destination)
+        if getattr(self, '_direct_io', False):
+            self._record_direct_io('read', False)
         return True
 
     def _finalize_read(
@@ -943,11 +1484,53 @@ def _install_hicache_file_hooks() -> None:
     ) -> tuple[bool, str, str]:
         suffixed = self._get_suffixed_key(storage_key)
         tensor_path = os.path.join(self.file_path, f"{suffixed}.bin")
-        scratch = self._get_thread_scratch(spec)
-        ok = self._read_file_into_tensor(suffixed, tensor_path, scratch)
+        views = _pool_page_views(host_pool, page_offset, spec)
+        if (views is not None and len(views) == 1
+                and views[0].data_ptr() % _DIRECT_ALIGNMENT == 0):
+            # _read_file_into_tensor handles both aligned pread and RAM memmove.
+            ok = self._read_file_into_tensor(suffixed, tensor_path, views[0])
+        else:
+            scratch = self._get_thread_scratch(spec)
+            ok = self._read_file_into_tensor(suffixed, tensor_path, scratch)
+            if ok:
+                if views is not None:
+                    source = scratch.data_ptr()
+                    for view in views:
+                        size = view.numel() * view.element_size()
+                        _memmove(view.data_ptr(), source, size)
+                        source += size
+                else:
+                    host_pool.set_from_flat_data_page(page_offset, scratch)
         if ok:
-            host_pool.set_from_flat_data_page(page_offset, scratch)
+            # Count successful RAM/disk reads, including direct-to-pool reads.
+            name = '_pool_fast_copy_reads' if views is not None else '_pool_fallback_reads'
+            with self._direct_stats_lock:
+                setattr(self, name, getattr(self, name) + 1)
         return ok, suffixed, tensor_path
+
+    def _serialize_page_from_pool(self, host_pool, page_offset):
+        """Gather known pool pages without parallel PyTorch copies.
+
+        Multi-slice results borrow thread-local scratch: callers must finish
+        consuming it on this thread before serializing another page.
+        """
+        # Unknown/custom pools retain their getter contract, including mocks
+        # without a dummy-page allocator.
+        if not callable(getattr(host_pool, 'get_dummy_flat_data_page', None)):
+            return host_pool.get_data_page(page_offset)
+        spec = self._flat_page_spec(host_pool)
+        views = _pool_page_views(host_pool, page_offset, spec)
+        if views is None:
+            return host_pool.get_data_page(page_offset)
+        if len(views) == 1:
+            return views[0].reshape(spec[0])
+        scratch = self._get_thread_scratch(spec)
+        destination = scratch.data_ptr()
+        for view in views:
+            size = view.numel() * view.element_size()
+            _memmove(destination, view.data_ptr(), size)
+            destination += size
+        return scratch
 
     @_guard_io
     def batch_get_v1(
@@ -1064,11 +1647,11 @@ def _install_hicache_file_hooks() -> None:
     ) -> tuple[bool, Optional[str]]:
         tmp_path = None
         try:
-            data_page = host_pool.get_data_page(page_offset)
+            data_page = self._serialize_page_from_pool(host_pool, page_offset)
             tmp_path = os.path.join(self.file_path, f".{uuid.uuid4().hex}.tmp")
             raw = data_page.contiguous().view(dtype=torch.uint8).numpy()
-            if getattr(self, '_write_fsync', False):
-                _write_bytes_to_file(tmp_path, raw.tobytes(), fsync=True)
+            if getattr(self, '_write_fsync', False) or getattr(self, '_direct_io', False):
+                self._write_disk_bytes(tmp_path, raw.tobytes(), fsync=self._write_fsync)
             else:
                 raw.tofile(tmp_path)
             return True, tmp_path
@@ -1095,12 +1678,13 @@ def _install_hicache_file_hooks() -> None:
         page_size = getattr(host_pool, "page_size", 1) or 1
         if getattr(self, '_bounce_buffer', None) is not None or getattr(self, '_rw_gate', None) is not None:
             # Copy on the caller thread before returning ownership of host_indices.
-            return [self.set(key, host_pool.get_data_page(int(host_indices[i * page_size].item())))
+            # Each set consumes scratch into owned bytes before the next gather.
+            return [self.set(key, self._serialize_page_from_pool(host_pool, int(host_indices[i * page_size].item())))
                     for i, key in enumerate(keys)]
         if len(keys) == 1 or self._write_executor is None:
             results: List[bool] = []
             for i, key in enumerate(keys):
-                data_page = host_pool.get_data_page(
+                data_page = self._serialize_page_from_pool(host_pool,
                     int(host_indices[i * page_size].item())
                 )
                 results.append(self.set(key, data_page))
@@ -1137,6 +1721,7 @@ def _install_hicache_file_hooks() -> None:
                 results[i] = False
                 continue
             page_offset = int(host_indices[i * page_size].item())
+            # Gather in the worker, then finish writing before its scratch is reused.
             future = self._write_executor.submit(
                 self._write_page_to_tmp, key, host_pool, page_offset
             )
@@ -1174,6 +1759,17 @@ def _install_hicache_file_hooks() -> None:
             for dup_idx in dup_of_job.get(key, ()):
                 results[dup_idx] = committed
         return results
+
+    def _write_page(self, pool_name, key, host_pool, page_offset):
+        return self.set(self._log_key(pool_name, key),
+                        self._serialize_page_from_pool(host_pool, page_offset))
+
+    @_guard_write
+    def batch_set_v2(self, transfers, extra_info=None):
+        # Keep the entire batch alive across clear/close and share one yield
+        # budget, just like v1. Each set owns its bytes before scratch reuse.
+        self._yield_write_if_reading()
+        return orig_batch_set_v2(self, transfers, extra_info)
 
     @_guard_write
     def _file_set(
@@ -1225,13 +1821,14 @@ def _install_hicache_file_hooks() -> None:
                 if bounce is not None and bounce.submit(suffixed, tensor_path, raw, on_commit, on_abort):
                     return True
                 with gate.write_phase() if gate is not None else nullcontext():
-                    _write_bytes_to_file(tmp_path, raw, fsync=self._write_fsync)
+                    self._write_disk_bytes(tmp_path, raw, fsync=self._write_fsync,
+                                           **_preempt_write_options(gate, self._preempt_chunk_bytes))
                     os.replace(tmp_path, tensor_path)
                     on_commit()
                 return True
             raw = value.contiguous().view(dtype=torch.uint8).numpy()
-            if getattr(self, '_write_fsync', False):
-                _write_bytes_to_file(tmp_path, raw.tobytes(), fsync=True)
+            if getattr(self, '_write_fsync', False) or getattr(self, '_direct_io', False):
+                self._write_disk_bytes(tmp_path, raw.tobytes(), fsync=self._write_fsync)
             else:
                 raw.tofile(tmp_path)
             os.replace(tmp_path, tensor_path)
@@ -1316,7 +1913,8 @@ def _install_hicache_file_hooks() -> None:
             with gate.write_phase():
                 try:
                     for filename in os.listdir(self.file_path):
-                        if filename in ('.hohlraum_rw_gate.lock', '.hohlraum_rw_gate.shm'):
+                        if filename in ('.hohlraum_rw_gate.lock', '.hohlraum_rw_gate.shm',
+                                        '.hohlraum_preempt_rw_gate.lock', '.hohlraum_preempt_rw_gate.shm'):
                             continue
                         path = os.path.join(self.file_path, filename)
                         if os.path.isfile(path):
@@ -1337,6 +1935,9 @@ def _install_hicache_file_hooks() -> None:
 
     HiCacheFile.__init__ = __init__
     HiCacheFile.close = close
+    HiCacheFile.io_stats = io_stats
+    HiCacheFile._record_direct_io = _record_direct_io
+    HiCacheFile._write_disk_bytes = _write_disk_bytes
     HiCacheFile._work_guard = _work_guard
     HiCacheFile._track_read = _track_read
     HiCacheFile._host_free_above_low_water = _host_free_above_low_water
@@ -1353,7 +1954,11 @@ def _install_hicache_file_hooks() -> None:
     HiCacheFile.batch_get_v1 = batch_get_v1
     HiCacheFile.batch_get_v2 = batch_get_v2
     HiCacheFile._write_page_to_tmp = _write_page_to_tmp
+    HiCacheFile._serialize_page_from_pool = _serialize_page_from_pool
+    HiCacheFile._write_page = _write_page
     HiCacheFile.batch_set_v1 = batch_set_v1
+    if orig_batch_set_v2 is not None:
+        HiCacheFile.batch_set_v2 = batch_set_v2
     HiCacheFile.set = _file_set
     HiCacheFile.exists = exists
     HiCacheFile._collect_existing_component_keys = _collect_existing_component_keys

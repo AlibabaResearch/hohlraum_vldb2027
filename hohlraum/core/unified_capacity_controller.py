@@ -93,7 +93,8 @@ class UnifiedCapacityController:
         self._interval_ssd_tokens = self._interval_ssd_wait_s = 0.0
         self._interval_write_bytes = 0
 
-    def _new_epoch(self, now):
+    def _new_epoch(self, now, reason='reset'):
+        # Accept the reason passed by CapacityConsensus's shared controller API.
         self.epoch += 1
         self.window_start = now
         self.next_tick = now + self.period
