@@ -118,15 +118,49 @@ shrink under read pressure.
 
 The controller is in `hohlraum/core/unified_capacity_controller.py`.
 `hohlraum/core/read_pressure.py` measures exposed SSD read wait;
-`hohlraum/core/parallel_file_io.py` provides optional external asynchronous
-write bounce buffers and cross-process exclusive read/write phase gating.
-Both options are off by default. Native runs can enable either or both with
-`SGLANG_HICACHE_FILE_EXCLUSIVE_RW=1` and
-`SGLANG_HICACHE_FILE_WRITE_BOUNCE_GB` set above zero (decimal GB per rank). These hooks require
-no modifications to `third_party/`. `hohlraum/experiments/calibrate_ssd.py`
-measures the local SSD's concurrent read/write profile, and
-`hohlraum/core/virtual_io_runtime.py` models calibrated I/O service and overlap
-for HiSim.
+`hohlraum/core/parallel_file_io.py` provides the native storage I/O hooks.
+Native SGLang runs via `./run.sh` or `python3 -m hohlraum.experiments.run
+--backend sglang ...` enable the VLDB 2027 real-hardware configuration by
+default: zero-copy `O_DIRECT`, a cross-process preemptive read-priority gate
+with 4 MiB write chunks and two-state high/low watermarks of `0.75`/`0.50`,
+and an 8 GB/rank asynchronous write bounce buffer (decimal GB).
+
+The runner applies these defaults with `env.setdefault`, preserving explicit
+environment variable overrides:
+
+| Environment variable | Native default |
+|---|---:|
+| `SGLANG_HICACHE_FILE_EXACT_INDEX` | `1` |
+| `SGLANG_HICACHE_FILE_DIRECT_IO` | `1` |
+| `SGLANG_HICACHE_FILE_PREEMPT_RW` | `1` |
+| `SGLANG_HICACHE_FILE_PREEMPT_CHUNK_MB` | `4.0` |
+| `SGLANG_HICACHE_FILE_PREEMPT_HIGH_WATER` | `0.75` |
+| `SGLANG_HICACHE_FILE_PREEMPT_LOW_WATER` | `0.50` |
+| `SGLANG_HICACHE_FILE_WRITE_BOUNCE_GB` | `8.0` |
+| `SGLANG_HICACHE_FILE_EXCLUSIVE_RW` | `0` |
+| `SGLANG_HICACHE_FILE_WRITE_FSYNC` | `0` |
+| `SGLANG_HICACHE_FILE_IO_WORKERS` | `8` |
+| `SGLANG_HICACHE_FILE_WRITE_WORKERS` | `1` |
+| `SGLANG_HICACHE_FILE_READ_PRIORITY` | `0` |
+
+The preemptive gate supplies read priority; the separate legacy exclusive gate
+and per-process read-priority mode are disabled. For filesystems without
+`O_DIRECT`, use `SGLANG_HICACHE_FILE_DIRECT_IO=0 ./run.sh --ssd /path/on/ssd`.
+Each native case records the resolved `SGLANG_HICACHE*` settings in
+`environment.json`. These launcher defaults leave low-level unit defaults and
+`third_party/` unchanged.
+
+For hosts with less free SSD space than the combined one-hour warmup and
+four-hour formal writes (about 1.4 TB), optionally enable bounded-disk LRU
+eviction. Set `SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE` to a per-rank storage cap
+that fits the available space across all ranks, together with
+`SGLANG_HICACHE_FILE_BACKEND_EVICTION_RATIO=0.99` and
+`SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE=80G` to retain free-space headroom.
+These eviction settings are opt-in.
+
+`hohlraum/experiments/calibrate_ssd.py` measures the local SSD's concurrent
+read/write profile, and `hohlraum/core/virtual_io_runtime.py` models calibrated
+I/O service and overlap for HiSim.
 
 ### Expected behavior on different SSDs
 
@@ -135,8 +169,8 @@ concurrent writes and on whether reads overlap with GPU compute. Low bandwidth
 or strong read/write interference increases exposed SSD read wait, making host
 DRAM more valuable as read cache. The controller then tends to keep staging
 small, with smaller gains. Higher bandwidth and little read/write interference
-can allow reads to overlap with GPU compute. The optional exclusive read/write
-mode and write bounce buffer can also reduce interference. Lower exposed read
+can allow reads to overlap with GPU compute. The default preemptive gate and
+write bounce buffer can also reduce interference. Lower exposed read
 wait favors larger staging pools, up to the 100 GB expansion cap, and larger
 gains. Workload reuse and write-budget pressure also affect the result.
 Use `python3 -m hohlraum.experiments.calibrate_ssd --help` to measure the local

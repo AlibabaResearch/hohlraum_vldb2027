@@ -13,6 +13,20 @@ ROOT=Path(__file__).resolve().parents[2]
 VENDOR=ROOT/'third_party/sglang'
 DEFAULT_PROTOCOL=ROOT/'hohlraum/experiments/protocol.json'
 LOADS=('low','medium','high')
+NATIVE_STORAGE_IO_DEFAULTS = {
+    'SGLANG_HICACHE_FILE_EXACT_INDEX': '1',
+    'SGLANG_HICACHE_FILE_DIRECT_IO': '1',
+    'SGLANG_HICACHE_FILE_PREEMPT_RW': '1',
+    'SGLANG_HICACHE_FILE_PREEMPT_CHUNK_MB': '4.0',
+    'SGLANG_HICACHE_FILE_PREEMPT_HIGH_WATER': '0.75',
+    'SGLANG_HICACHE_FILE_PREEMPT_LOW_WATER': '0.50',
+    'SGLANG_HICACHE_FILE_WRITE_BOUNCE_GB': '8.0',
+    'SGLANG_HICACHE_FILE_EXCLUSIVE_RW': '0',
+    'SGLANG_HICACHE_FILE_WRITE_FSYNC': '0',
+    'SGLANG_HICACHE_FILE_IO_WORKERS': '8',
+    'SGLANG_HICACHE_FILE_WRITE_WORKERS': '1',
+    'SGLANG_HICACHE_FILE_READ_PRIORITY': '0',
+}
 
 def load(path):return json.loads(Path(path).read_text())
 
@@ -239,9 +253,9 @@ def main():
         # Profiles explicitly request trace context lengths; synthetic replay
         # does not evaluate model quality beyond its trained context window.
         env.setdefault('SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN','1')
-        # Each native case owns a fresh private SSD directory; avoid redundant
-        # per-page os.path.exists/scandir RPCs across all policies equally.
-        env.setdefault('SGLANG_HICACHE_FILE_EXACT_INDEX','1')
+        # Paper's native storage I/O configuration; explicit env overrides win.
+        for name, value in NATIVE_STORAGE_IO_DEFAULTS.items():
+            env.setdefault(name, value)
         if resident_warmup:env['HOHLRAUM_RESIDENT_WARMUP']='1'
         if cfg['enabled']:
             env.update(lifecycle_environment(assets['priors']))
