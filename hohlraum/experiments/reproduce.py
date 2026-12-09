@@ -219,7 +219,7 @@ def main():
     parser.add_argument('--protocol',type=Path,help='Serving protocol JSON')
     parser.add_argument('--policies',nargs='+',choices=['unlimited','budget640','admission-dynamic','staging'],default=['unlimited','budget640','admission-dynamic','staging'])
     parser.add_argument('--staging-gb',type=float,default=30)
-    parser.add_argument('--dynamic-capacity',action='store_true')
+    parser.add_argument('--dynamic-capacity',action=argparse.BooleanOptionalAction,default=True)
     parser.add_argument('--capacity-controller',choices=['throughput','tiered'],help="Select dynamic capacity controller: 'throughput' (refined unified controller, default) or 'tiered' (paper's 5-minute tiered controller)")
     parser.add_argument('--admission-threshold',type=float)
     parser.add_argument('--fixed-admission-threshold',action='store_true')
@@ -306,7 +306,7 @@ def main():
                  '--dataset',dataset,'--seed',str(seed),'--load',load,
                  '--concurrency',str(point['concurrency']),'--output',str(case),
                  '--policies',*a.policies,'--staging-gb',str(a.staging_gb)]
-            if a.dynamic_capacity:cmd.append('--dynamic-capacity')
+            cmd.append('--dynamic-capacity' if a.dynamic_capacity else '--no-dynamic-capacity')
             if a.capacity_controller is not None:cmd+=['--capacity-controller',a.capacity_controller]
             if a.fixed_admission_threshold:cmd.append('--fixed-admission-threshold')
             if a.fast_warmup:cmd.append('--fast-warmup')

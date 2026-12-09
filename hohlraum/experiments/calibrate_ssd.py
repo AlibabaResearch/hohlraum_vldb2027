@@ -1,15 +1,18 @@
-"""CPU-only Linux SSD calibration: python -m hohlraum.experiments.calibrate_ssd --help."""
+"""CPU-only SSD calibration: python -m hohlraum.experiments.calibrate_ssd --help."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import errno
 import json
+import mmap
 import os
 from pathlib import Path
 import statistics
 import shutil
-import sys
 import threading
 import time
+
+DIRECT_IO_UNSUPPORTED = {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}
 
 
 def positive(value):
@@ -27,47 +30,113 @@ def workers(value):
 
 
 def cold(fd):
-    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    if hasattr(os, 'posix_fadvise'):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError as exc:
+            if exc.errno not in DIRECT_IO_UNSUPPORTED:
+                raise
 
 
-def write_page(path, data, fsync=False):
+def can_direct_io(size, direct_io):
+    return bool(direct_io and getattr(os, 'O_DIRECT', 0) and size > 0 and size % 4096 == 0)
+
+
+def _direct_page(path, buffer, *, write, fsync=False):
+    """Transfer through a page-aligned buffer; readv preserves its alignment."""
+    owned = not isinstance(buffer, mmap.mmap)
+    aligned = mmap.mmap(-1, len(buffer)) if owned else buffer
+    try:
+        if owned and write:
+            aligned[:] = buffer
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC if write else os.O_RDONLY
+        fd = os.open(path, flags | os.O_DIRECT, 0o666)
+        try:
+            offset = 0
+            with memoryview(aligned) as whole:
+                while offset < len(whole):
+                    with whole[offset:] as view:
+                        count = os.write(fd, view) if write else os.readv(fd, [view])
+                    if not count:
+                        raise OSError('short write' if write else 'short read')
+                    offset += count
+            if write and fsync:
+                getattr(os, 'fdatasync', os.fsync)(fd)
+        finally:
+            os.close(fd)
+        if owned and not write:
+            buffer[:] = aligned
+    finally:
+        if owned:
+            aligned.close()
+
+
+def write_page(path, data, fsync=False, direct_io=True):
     temporary = path.with_suffix('.tmp')
     try:
-        _write_page(temporary, data, fsync)
+        used_direct = False
+        if can_direct_io(len(data), direct_io):
+            try:
+                _direct_page(temporary, data, write=True, fsync=fsync)
+                used_direct = True
+            except OSError as exc:
+                if exc.errno not in DIRECT_IO_UNSUPPORTED:
+                    raise
+        if not used_direct:
+            _write_page(temporary, data, fsync)
         os.replace(temporary, path)
+        return used_direct
     finally:
         temporary.unlink(missing_ok=True)
 
 
 def _write_page(path, data, fsync):
     with open(path, 'wb', buffering=0) as stream:
-        view = memoryview(data)
-        while view:
-            count = stream.write(view)
-            if not count:
-                raise OSError('short write')
-            view = view[count:]
+        offset = 0
+        with memoryview(data) as whole:
+            while offset < len(whole):
+                with whole[offset:] as view:
+                    count = stream.write(view)
+                if not count:
+                    raise OSError('short write')
+                offset += count
         if fsync:
             stream.flush()
             getattr(os, 'fdatasync', os.fsync)(stream.fileno())
         cold(stream.fileno())
 
 
-def read_page(path, buffer):
+def read_page(path, buffer, direct_io=True):
+    if can_direct_io(len(buffer), direct_io) and hasattr(os, 'readv'):
+        try:
+            _direct_page(path, buffer, write=False)
+            return True
+        except OSError as exc:
+            if exc.errno not in DIRECT_IO_UNSUPPORTED:
+                raise
     with open(path, 'rb', buffering=0) as stream:
         cold(stream.fileno())
-        view = memoryview(buffer)
-        while view:
-            count = stream.readinto(view)
-            if not count:
-                raise OSError('short read')
-            view = view[count:]
+        offset = 0
+        with memoryview(buffer) as whole:
+            while offset < len(whole):
+                with whole[offset:] as view:
+                    count = stream.readinto(view)
+                if not count:
+                    raise OSError('short read')
+                offset += count
         cold(stream.fileno())
+    return False
 
 
-def measure(root, r, w, size, ops, mixed_seconds=6.0, fsync=False, write_ops=None):
+def measure(root, r, w, size, ops, mixed_seconds=6.0, fsync=False, write_ops=None, direct_io=True):
     # Unique files per operation avoid concurrent cache hits and overwrites.
     data = os.urandom(size)
+    use_direct = can_direct_io(size, direct_io)
+    if use_direct:
+        aligned = mmap.mmap(-1, size)
+        aligned[:] = data
+        data = aligned
+    direct_modes = [use_direct] * (r+w)
     paths = [[root / f'{i}-{j}' for j in range(ops if i < r else (write_ops or ops))]
              for i in range(r+w)]
     stop_event = threading.Event()
@@ -77,27 +146,34 @@ def measure(root, r, w, size, ops, mixed_seconds=6.0, fsync=False, write_ops=Non
     barrier = threading.Barrier(r+w+1, action=start_window)
 
     def run(index):
-        buffer = bytearray(size) if index < r else data
+        buffer = (mmap.mmap(-1, size) if use_direct else bytearray(size)) if index < r else data
         samples = []
-        barrier.wait()
-        index_op = 0
-        while not stop_event.is_set() and (r and w or index_op < len(paths[index])):
-            path = paths[index][index_op % len(paths[index])]
-            start = time.perf_counter()
-            if index < r:
-                read_page(path, buffer)
-            else:
-                write_page(path, buffer, fsync)
-            end = time.perf_counter()
-            if start >= window[0] and end <= window[1]:
-                samples.append(end-start)
-            index_op += 1
-        return samples
+        try:
+            barrier.wait()
+            index_op = 0
+            while not stop_event.is_set() and (r and w or index_op < len(paths[index])):
+                path = paths[index][index_op % len(paths[index])]
+                start = time.perf_counter()
+                if index < r:
+                    used_direct = read_page(path, buffer, direct_io=direct_modes[index])
+                else:
+                    used_direct = write_page(path, buffer, fsync, direct_io=direct_modes[index])
+                # Once unsupported, avoid retrying the syscall on every operation.
+                direct_modes[index] = direct_modes[index] and used_direct
+                end = time.perf_counter()
+                if start >= window[0] and end <= window[1]:
+                    samples.append(end-start)
+                index_op += 1
+            return samples
+        finally:
+            if index < r and isinstance(buffer, mmap.mmap):
+                buffer.close()
 
     try:
-        for group in paths[:r]:
+        for index, group in enumerate(paths[:r]):
             for path in group:
-                write_page(path, data, fsync=True)
+                used_direct = write_page(path, data, fsync=True, direct_io=direct_modes[index])
+                direct_modes[index] = direct_modes[index] and used_direct
         with ThreadPoolExecutor(max_workers=r+w) as pool:
             futures = [pool.submit(run, i) for i in range(r+w)]
             barrier.wait()
@@ -112,8 +188,11 @@ def measure(root, r, w, size, ops, mixed_seconds=6.0, fsync=False, write_ops=Non
         return [read_bytes/elapsed/1e9, write_bytes/elapsed/1e9], {
             'elapsed_s': elapsed, 'read_bytes': read_bytes,
             'write_bytes': write_bytes,
+            'direct_io': all(direct_modes),
             'mean_op_s': [statistics.mean(s) if s else 0.0 for s in samples]}
     finally:
+        if isinstance(data, mmap.mmap):
+            data.close()
         for group in paths:
             for path in group:
                 path.unlink(missing_ok=True)
@@ -134,12 +213,12 @@ def main():
     parser.add_argument('--tp-size', type=positive, default=1,
                         help='workers per logical worker; page-bytes is per rank')
     parser.add_argument('--repeats', type=positive, default=1)
+    parser.add_argument('--direct-io', action=argparse.BooleanOptionalAction, default=True,
+                        help='use O_DIRECT with aligned buffers where supported (default)')
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
     if not 0 < args.mixed_seconds < float('inf'):
         parser.error('--mixed-seconds must be finite and positive')
-    if not sys.platform.startswith('linux') or not hasattr(os, 'posix_fadvise'):
-        parser.error('Linux posix_fadvise is required for cold-cache measurements')
     if args.dir.exists():
         parser.error('--dir must not already exist')
     if args.output.resolve().is_relative_to(args.dir.resolve()):
@@ -154,7 +233,8 @@ def main():
         def repeated_measure(r, w, size):
             runs = [measure(args.dir, r * args.tp_size, w * args.tp_size,
                             size, args.ops_per_worker, args.mixed_seconds,
-                            fsync=args.write_mode == 'sustained', write_ops=args.write_ops)
+                            fsync=args.write_mode == 'sustained', write_ops=args.write_ops,
+                            direct_io=args.direct_io)
                     for _ in range(args.repeats)]
             throughput = [statistics.median(run[0][i] for run in runs) for i in range(2)]
             return throughput, runs[0][1] if args.repeats == 1 else {'repeats': [run[1] for run in runs]}
@@ -180,7 +260,11 @@ def main():
                            'mixed_seconds': args.mixed_seconds, 'fsync': args.write_mode == 'sustained',
                            'write_mode': args.write_mode, 'tp_size': args.tp_size,
                            'write_ops': args.write_ops, 'repeats': args.repeats,
-                           'method': 'unbuffered temporary writes + replace; DONTNEED; shared overlap window GB/s'}}
+                           'direct_io_requested': args.direct_io,
+                           'direct_io': all(run.get('direct_io', False) for measurement in
+                                            [*measurements.values(), *(p[1] for p in probes)]
+                                            for run in measurement.get('repeats', [measurement])),
+                           'method': 'O_DIRECT where supported; buffered fallback + DONTNEED where available; temporary writes + replace; shared overlap window GB/s'}}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2)+'\n')
 

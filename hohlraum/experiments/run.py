@@ -97,7 +97,7 @@ def policy_config(policy, protocol, case, library=None, staging_gb=0, *, warmup=
     if enabled and policy=="staging":
         # (Staging + SSD) assumes WT backing ownership, allowing read copies
         # to leave while HBM remains. These flags are not prefetch-failure tuning.
-        cfg.update(stage_hbm_leaves=True,stage_hbm_dram_leaves=True)
+        cfg.update(stage_hbm_leaves=True,stage_hbm_dram_leaves=True,dynamic_capacity=dynamic_capacity)
     if enabled and policy=="staging" and dynamic_capacity:
         cfg.update(dynamic_capacity=True,capacity_control=dict(protocol["capacity_control"]))
     return cfg
@@ -143,7 +143,7 @@ def main():
     p.add_argument('--protocol',type=Path,help='Serving protocol JSON')
     p.add_argument('--policies',nargs='+',choices=['unlimited','budget640','admission-dynamic','staging'],default=['unlimited','budget640','admission-dynamic'])
     p.add_argument('--staging-gb',type=float,default=30)
-    p.add_argument('--dynamic-capacity',action='store_true',help='Enable capacity controller for staging policy; initial size is --staging-gb')
+    p.add_argument('--dynamic-capacity',action=argparse.BooleanOptionalAction,default=True,help='Enable capacity controller for staging policy (default); initial size is --staging-gb')
     p.add_argument('--capacity-controller',choices=['throughput','tiered'],help="Select dynamic capacity controller: 'throughput' (refined unified controller, default) or 'tiered' (paper's 5-minute tiered controller)")
     p.add_argument('--admission-threshold',type=float,help='Explicit threshold override recorded in the protocol')
     p.add_argument('--fixed-admission-threshold',action='store_true',help='Keep the configured threshold constant for a controlled comparison')
@@ -254,6 +254,9 @@ def main():
         # does not evaluate model quality beyond its trained context window.
         env.setdefault('SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN','1')
         # Paper's native storage I/O configuration; explicit env overrides win.
+        if (env.get('SGLANG_HICACHE_FILE_EXCLUSIVE_RW', '').strip().lower() in {'1', 'true', 'yes', 'on'}
+                and 'SGLANG_HICACHE_FILE_PREEMPT_RW' not in env):
+            env['SGLANG_HICACHE_FILE_PREEMPT_RW'] = '0'
         for name, value in NATIVE_STORAGE_IO_DEFAULTS.items():
             env.setdefault(name, value)
         if resident_warmup:env['HOHLRAUM_RESIDENT_WARMUP']='1'

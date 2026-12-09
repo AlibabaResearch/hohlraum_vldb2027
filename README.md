@@ -43,10 +43,11 @@ concurrencies, the runner uses that seed's medium arrival plan.
 | Playing | 94268 | 19 | 36 | 37 |
 
 Each load point compares unlimited writes, a 640 GB baseline, admission-only,
-and staging with a fixed 30 GB pool. Dynamic capacity is off by default.
-To enable it from 100 GB in the main comparison or 30 GB in the capacity study, add
-`--policies staging --staging-gb 100 --dynamic-capacity`. Both dynamic capacity
-controllers are included:
+and staging with dynamic capacity enabled by default (`--dynamic-capacity`),
+starting from `--staging-gb 30` with `--capacity-controller throughput`.
+For fixed staging, pass `--policies staging --staging-gb 30 --no-dynamic-capacity`;
+use `--staging-gb 0 --no-dynamic-capacity` for zero staging capacity.
+Both dynamic capacity controllers are included:
 
 - **Unified marginal-throughput controller (`--capacity-controller throughput`, default)**:
   `hohlraum/core/unified_capacity_controller.py` (`capacity_control` in
@@ -144,7 +145,10 @@ environment variable overrides:
 | `SGLANG_HICACHE_FILE_READ_PRIORITY` | `0` |
 
 The preemptive gate supplies read priority; the separate legacy exclusive gate
-and per-process read-priority mode are disabled. For filesystems without
+and per-process read-priority mode are disabled. Explicitly setting
+`SGLANG_HICACHE_FILE_EXCLUSIVE_RW=1` automatically disables the default
+preemptive gate, unless `SGLANG_HICACHE_FILE_PREEMPT_RW` is also explicitly set.
+For filesystems without
 `O_DIRECT`, use `SGLANG_HICACHE_FILE_DIRECT_IO=0 ./run.sh --ssd /path/on/ssd`.
 Each native case records the resolved `SGLANG_HICACHE*` settings in
 `environment.json`. These launcher defaults leave low-level unit defaults and
@@ -159,8 +163,11 @@ that fits the available space across all ranks, together with
 These eviction settings are opt-in.
 
 `hohlraum/experiments/calibrate_ssd.py` measures the local SSD's concurrent
-read/write profile, and `hohlraum/core/virtual_io_runtime.py` models calibrated
-I/O service and overlap for HiSim.
+read/write profile using `O_DIRECT` by default, with a buffered I/O fallback
+when direct I/O is unavailable or unsupported. Pass `--no-direct-io` to disable
+direct I/O. Buffered I/O uses `posix_fadvise` where supported to evict cached
+pages. `hohlraum/core/virtual_io_runtime.py` models calibrated I/O service and
+overlap for HiSim.
 
 ### Expected behavior on different SSDs
 
