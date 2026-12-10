@@ -39,7 +39,7 @@ class UnifiedCapacityController:
         self.step_tokens = max(page, int(host.total_tokens * self.step_fraction) // page * page)
         self.ghost_max_pages = max(1, self.step_tokens // page)
         self.noise_floor_tok_s = page / self.period
-        self.min_net_tok_s = max(self.noise_floor_tok_s, 0.20 * self.step_tokens / self.period)
+        self.min_net_tok_s = self.noise_floor_tok_s
         self.hysteresis_ratio = 1.20
         cap_by_read = host.total_tokens - math.ceil(host.total_tokens * self.min_read_fraction / page) * page
         if self.max_staging_gb is not None:

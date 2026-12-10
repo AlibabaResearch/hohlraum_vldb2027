@@ -108,8 +108,9 @@ when no ghost hit occurs. Write-saving marginals use measured staging
 dwell-to-decision and rejection slack.
 
 Normal resizing begins with one controller period of cold-start observation
-before marginal decisions. A minimum net-gain floor rejects small absolute
-differences, and a 20% relative hysteresis deadband rejects near ties. First and
+before marginal decisions. A one-page-per-period sampling noise floor rejects
+discrete quantization noise, and a 20% relative hysteresis deadband rejects near
+ties. First and
 same-direction steps are immediate; reversals require two consecutive qualifying
 periods with no pending resize. Normal expansion is capped at 100 GB per node:
 50 GB per rank in two-GPU native runs and 100 GB aggregate in HiSim. At least
