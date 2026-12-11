@@ -10,7 +10,6 @@
   "hicache_write_policy": "write_through",
   "hicache_storage_backend": "file",
   "hicache_storage_prefetch_policy": "wait_complete",
-  "max_total_tokens": 2213888,
   "max_running_requests": 128,
   "page_size": 1024,
   "chunked_prefill_size": 8192,
